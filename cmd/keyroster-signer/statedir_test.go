@@ -19,6 +19,14 @@ import (
 // that the --out file was not written. The last leaf is the control: a
 // directory that the caller owns with mode 0700 gets past the check, so the
 // refusals above come from the directory and not from the arguments.
+//
+// The directory of another owner is /: the test makes no ownership change and
+// needs no privilege. Nothing is written there, because the check refuses
+// before the lock and the database, and --out lies below a temporary
+// directory. Where the caller owns / (root outside a user namespace), there is
+// no directory of another owner to refuse and the leaf skips, as the package's
+// other tests that need an ordinary user do; CI runs the package as an
+// ordinary user.
 func TestCAInitStateDir(t *testing.T) {
 	caInit := func(t *testing.T, dir, backend string) (int, string) {
 		t.Helper()
@@ -74,24 +82,19 @@ func TestCAInitStateDir(t *testing.T) {
 	}
 
 	t.Run("other_owner", func(t *testing.T) {
-		dir := "/"
-		if os.Getuid() == 0 {
-			dir = filepath.Join(t.TempDir(), "state")
-			if err := os.Mkdir(dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chown(dir, 65534, 65534); err != nil {
-				t.Fatalf("the test needs a directory owned by another user, and chown to uid 65534 failed: %v", err)
-			}
-		} else {
-			fi, err := os.Lstat(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			st, ok := fi.Sys().(*syscall.Stat_t)
-			if !ok || int64(st.Uid) == int64(os.Getuid()) {
-				t.Fatalf("the test needs a directory owned by another user, and %s is the caller's", dir)
-			}
+		// The one fixture is /, which another user owns. ca-init refuses it
+		// before the lock and the database, so nothing is written there.
+		const dir = "/"
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatalf("cannot read the owner of %s", dir)
+		}
+		if int64(st.Uid) == int64(os.Getuid()) {
+			t.Skip("ca-init's owner check needs a directory of another user, and / is the caller's; run the tests as a normal user")
 		}
 		refused(t, dir, "agent", "is not owned by uid")
 	})
