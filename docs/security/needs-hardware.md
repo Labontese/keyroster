@@ -70,10 +70,13 @@ firmware **5.3 to 5.6** (P-256). For each:
 - [ ] Before `ca-init`: `ykman piv keys info 82` reports an empty slot, and
       the backend treats it as empty (piv-go maps the card's status word
       0x6A88 to `ErrNotFound`; unverified).
-- [ ] `keyroster-signer ca-init --backend piv --backend-opt pin-file=...
-      --backend-opt mgmt-key-file=...`. Record the printed firmware and
-      algorithm line: `ssh-ed25519` on 5.7+, `ecdsa-sha2-nistp256` on older
-      firmware; custody `piv` for all five keys.
+- [ ] The two lines of piv.md step 4 as written: `sudo install -d` of the
+      state directory, then `keyroster-signer ca-init --backend piv
+      --backend-opt pin-file=... --backend-opt mgmt-key-file=...` as the
+      signer's user through `sudo runuser`, reaching the card by the polkit
+      rule of step 2. Record the printed firmware and algorithm line:
+      `ssh-ed25519` on 5.7+, `ecdsa-sha2-nistp256` on older firmware;
+      custody `piv` for all five keys.
 - [ ] `ykman piv keys info 82` to `86`: each slot holds a generated key with
       PIN policy ONCE and touch policy NEVER, and its public key matches
       `ca-pubkeys.json`.

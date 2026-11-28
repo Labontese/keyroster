@@ -285,8 +285,14 @@ key in hex (16, 24 or 32 bytes).
 
 ### 4. Initialise the CA
 
+`ca-init` refuses a state directory that the calling user does not own or
+whose mode is not 0700, and it does not create one. Root creates the
+directory and nothing below it, and the signer's user, which owns the files
+of step 3 and which step 2 lets use the card, runs `ca-init`:
+
 ```
-keyroster-signer ca-init --state-dir /var/lib/keyroster-signer \
+sudo install -d -o keyroster-signer -g keyroster-signer -m 0700 /var/lib/keyroster-signer
+sudo runuser -u keyroster-signer -- keyroster-signer ca-init --state-dir /var/lib/keyroster-signer \
   --backend piv \
   --backend-opt pin-file=/etc/keyroster-signer/piv/pin \
   --backend-opt mgmt-key-file=/etc/keyroster-signer/piv/mgmt-key
@@ -295,8 +301,15 @@ keyroster-signer ca-init --state-dir /var/lib/keyroster-signer \
 Without `--key` flags, `ca-init` generates the five keys on the card. It
 prints a line such as `YubiKey PIV firmware 5.7.1 → ssh-ed25519 keys,
 custody piv`, then one line per key with its fingerprint, algorithm and
-custody. Then continue with the root ceremony (`keyroster root sign`) and
-`keyroster-signer install-bundle` as for any backend.
+custody, and it writes `/var/lib/keyroster-signer/ca-pubkeys.json` (public
+keys only). The state directory is the signer's user's, so copy the file
+out as that user, as section 4 of
+[signer-install.md](../runbooks/signer-install.md) does. Then continue
+with the root ceremony (`keyroster root sign`) and `keyroster-signer
+install-bundle` as for any backend. `install-bundle` also runs as the
+signer's user (`sudo runuser -u keyroster-signer --`): the group options
+`-g keyroster-signer -G tss` of signer-install.md are for the TPM backend
+only.
 
 `ca-init` runs once per state directory; a second run is refused and
 changes nothing. It also refuses when any of the five slots already holds a
