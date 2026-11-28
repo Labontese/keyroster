@@ -101,7 +101,7 @@ func TestCAInitStateDir(t *testing.T) {
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(dir, 0o700); err != nil {
+		if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: the test sets the mode that ca-init requires
 			t.Fatal(err)
 		}
 		code, text := caInit(t, dir, "nosuch")
