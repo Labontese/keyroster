@@ -1668,6 +1668,11 @@ func pivEntryLine(path string) string {
 // creates the signer's directory.
 const pivInstallDirLine = "sudo install -d -o keyroster-signer -g keyroster-signer -m 0700 /etc/keyroster-signer/piv"
 
+// pivStateDirLine is the one line of piv.md step 4 that root runs: it
+// creates the signer's state directory, which ca-init does not create and
+// refuses unless the calling user owns it with mode 0700.
+const pivStateDirLine = "sudo install -d -o keyroster-signer -g keyroster-signer -m 0700 /var/lib/keyroster-signer"
+
 // pivMgmtKeyBlock is the management key's round trip of docs/backends/piv.md
 // step 5, word for word, as five consecutive lines of one fenced block: it
 // stops the signer, places the key at the stored path as the signer's
@@ -1976,6 +1981,54 @@ func TestCARotationBackendSteps(t *testing.T) {
 		if history < 0 || blockStart < 0 || history > blockStart {
 			t.Error("piv.md step 3 gives the history advice after the lines it is for (or not at all): `Turn the shell's history off first` must come before the block")
 		}
+	})
+	t.Run("piv_step_4_ca_init", func(t *testing.T) {
+		data := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "piv.md")))
+		// Step 4 creates the state directory as root and runs ca-init as the
+		// signer's user, which owns the directory. Its one fenced block is
+		// compared whole, so that no bare ca-init line (the calling user's,
+		// refused unless it owns the directory) and no other owner or mode in
+		// the directory line passes.
+		step4 := window(t, data, &signingSection{id: "step_4", file: "piv.md", section: "Setup",
+			start: "### 4. Initialise the CA", end: "### 5. Remove the management key from the signer host"})
+		wantBlock := []string{
+			pivStateDirLine,
+			"sudo runuser -u keyroster-signer -- keyroster-signer ca-init --state-dir /var/lib/keyroster-signer \\",
+			"--backend piv \\",
+			"--backend-opt pin-file=/etc/keyroster-signer/piv/pin \\",
+			"--backend-opt mgmt-key-file=/etc/keyroster-signer/piv/mgmt-key",
+		}
+		blocks := fencedBlocks(step4)
+		if len(blocks) != 1 {
+			t.Errorf("piv.md step 4 holds %d fenced blocks, want 1", len(blocks))
+		} else {
+			var got []string
+			for _, l := range blocks[0] {
+				got = append(got, strings.TrimSpace(l))
+			}
+			if !slices.Equal(got, wantBlock) {
+				t.Errorf("piv.md step 4's block is\n%s\nwant exactly these lines, in order\n%s",
+					strings.Join(got, "\n"), strings.Join(wantBlock, "\n"))
+			}
+		}
+		for _, l := range strings.Split(step4, "\n") {
+			l = strings.TrimSpace(l)
+			if strings.HasPrefix(l, "keyroster-signer ca-init") {
+				t.Errorf("piv.md step 4 runs ca-init as the calling user, who does not own the state directory: %s", l)
+			}
+			if strings.HasPrefix(l, "sudo keyroster-signer") {
+				t.Errorf("piv.md step 4 runs keyroster-signer as root, which does not own the state directory: %s", l)
+			}
+		}
+		holds(t, "piv.md step 4", step4, []string{
+			"refuses a state directory that the calling user does not own or whose mode is not 0700",
+			"it does not create one",
+			"Root creates the directory and nothing below it",
+			"it writes `/var/lib/keyroster-signer/ca-pubkeys.json`",
+			"copy the file out as that user",
+			"`install-bundle` also runs as the signer's user",
+			"are for the TPM backend only",
+		})
 	})
 	t.Run("piv_generation_slots_rule", func(t *testing.T) {
 		data := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "piv.md")))
