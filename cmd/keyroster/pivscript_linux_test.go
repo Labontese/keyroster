@@ -20,8 +20,9 @@ import (
 // `script -qec "sh -c '<script>' sh <path>" /dev/null`. It proves what
 // TestPIVSecretEntryScript cannot without a terminal: that two equal entries
 // write the file with mode 0600, that a paste that ends its own line followed
-// by an empty line is read as one entry, and that unequal entries, an end of
-// input after the first entry and an existing path write nothing.
+// by an empty line is read as one entry, that an empty line before the first
+// entry is ignored too, and that unequal entries, an end of input after the
+// first entry and an existing path write nothing.
 //
 // It does not look at the terminal's echo: with a pipe the input arrives
 // before `stty -echo` runs, so the terminal echoes it and the output holds
@@ -99,6 +100,11 @@ func TestPIVSecretEntryScriptOnTerminal(t *testing.T) {
 	t.Run("equal_entries", func(t *testing.T) {
 		path := newPath(t)
 		out, code := run(t, path, key+"\n"+key+"\n")
+		written(t, path, out, code)
+	})
+	t.Run("empty_line_before_the_first_entry", func(t *testing.T) {
+		path := newPath(t)
+		out, code := run(t, path, "\n"+key+"\n"+key+"\n")
 		written(t, path, out, code)
 	})
 	t.Run("entries_pasted_with_their_own_line_end_and_enter", func(t *testing.T) {

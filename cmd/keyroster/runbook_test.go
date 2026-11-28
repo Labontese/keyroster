@@ -1877,6 +1877,10 @@ func TestCARotationBackendSteps(t *testing.T) {
 			"Step 3 writes both files the same way",
 			"The fourth line asks for the key twice", "only after the fourth has printed `written:`",
 			"a line pasted together with the fourth would be read as the key",
+			"Turn the shell's history off first, as in step 3",
+			"then run this block of five lines, one at a time, on the signer host",
+			"press Enter after each unless the paste ended the line itself",
+			"Treat a key that reached the shell's prompt as exposed, as step 3 says",
 		})
 		// Step 3's root form is no longer an exception that step 5 excuses,
 		// and the key is no longer typed into a bare cat.
@@ -1890,6 +1894,11 @@ func TestCARotationBackendSteps(t *testing.T) {
 			if strings.Contains(flat, old.phrase) {
 				t.Errorf("piv.md step 5 %s", old.msg)
 			}
+		}
+		// The history advice comes before the block it is for.
+		history, blockStart := strings.Index(flat, "Turn the shell's history off first, as in step 3"), strings.Index(flat, "K=/etc/keyroster-signer/piv/mgmt-key")
+		if history < 0 || blockStart < 0 || history > blockStart {
+			t.Error("piv.md step 5 gives the history advice after the block (or not at all): `Turn the shell's history off first, as in step 3` must come before the block")
 		}
 	})
 	t.Run("piv_step_3_files", func(t *testing.T) {
@@ -1951,8 +1960,22 @@ func TestCARotationBackendSteps(t *testing.T) {
 			"Nothing is written as root below the signer's directory",
 			"no file with the key lies in a working directory of the signer host",
 			"A recorder of the terminal's input still sees them",
-			"treat a secret that reached the prompt as exposed",
+			"Treat a secret that reached the prompt as exposed",
+			"Turn the shell's history off first",
+			"press Enter after each unless the paste ended the line itself",
+			"kept in the shell's history unless the history is off",
+			"enter the current one, not the default",
 		})
+		// The history advice comes before the lines it is for, in the words
+		// that say it is the shell's history.
+		flat3 := normalizeSpace(step3)
+		if strings.Contains(flat3, "turn the history off first") {
+			t.Error("piv.md step 3 still gives the history advice after the lines in its old words: `turn the history off first`")
+		}
+		history, blockStart := strings.Index(flat3, "Turn the shell's history off first"), strings.Index(flat3, "sudo install -d")
+		if history < 0 || blockStart < 0 || history > blockStart {
+			t.Error("piv.md step 3 gives the history advice after the lines it is for (or not at all): `Turn the shell's history off first` must come before the block")
+		}
 	})
 	t.Run("piv_generation_slots_rule", func(t *testing.T) {
 		data := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "piv.md")))
