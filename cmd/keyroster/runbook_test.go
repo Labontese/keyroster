@@ -1646,13 +1646,17 @@ func TestMoveAsideSentence(t *testing.T) {
 // keyroster-signer -- sh -c '<script>' sh <path>` line, to write a secret
 // (the PIN, the management key) into a new file as the signer's user. It
 // refuses a path that already exists, whatever it is, before it asks; turns
-// the terminal's echo off and back on again, also on a signal; reads the
-// secret twice; and writes the file, with mode 0600 from umask 077, only
-// when both entries are equal and not empty. Anything else prints `nothing
-// written` and exits 1. It holds no apostrophe, so that it stays inside the
-// single quotes of those lines. TestPIVSecretEntryScript runs it without a
-// terminal; the entry under a terminal is measured by hand (UNVERIFIED in CI).
-const pivSecretEntryScript = `umask 077 && set -C && [ ! -e "$1" ] && [ ! -L "$1" ] && trap "stty echo" EXIT && trap "exit 1" HUP INT TERM && stty -echo && printf "enter: " >&2 && IFS= read -r a && printf "\nagain: " >&2 && IFS= read -r b && printf "\n" >&2 && [ -n "$a" ] && [ "$a" = "$b" ] && printf "%s\n" "$a" >"$1" && printf "written: %s\n" "$1" >&2 || { printf "nothing written\n" >&2; exit 1; }` //nolint:gosec // G101: a shell script, not a credential
+// the terminal's echo off and back on again (HUP, INT, QUIT and TERM end it
+// through that exit trap, and TSTP is ignored while it asks); reads the
+// secret twice, ignoring empty lines, so that a paste that ends its own line
+// followed by Enter is read as one entry; and writes the file, with mode
+// 0600 from umask 077, only when both entries are equal. Anything else
+// prints `nothing written` and exits 1. It holds no apostrophe, so that it
+// stays inside the single quotes of those lines. TestPIVSecretEntryScript
+// runs it without a terminal, and TestPIVSecretEntryScriptOnTerminal on one
+// (Linux only); the echo, the signals and the sudo lines are measured by hand
+// (UNVERIFIED in CI).
+const pivSecretEntryScript = `umask 077 && set -C && [ ! -e "$1" ] && [ ! -L "$1" ] && trap "stty echo" EXIT && trap "exit 1" HUP INT QUIT TERM && trap "" TSTP && stty -echo && printf "enter: " >&2 && a= && while [ -z "$a" ]; do IFS= read -r a || break; done && [ -n "$a" ] && printf "\nagain: " >&2 && b= && while [ -z "$b" ]; do IFS= read -r b || break; done && printf "\n" >&2 && [ "$a" = "$b" ] && printf "%s\n" "$a" >"$1" && printf "written: %s\n" "$1" >&2 || { printf "nothing written\n" >&2; exit 1; }` //nolint:gosec // G101: a shell script, not a credential
 
 // pivEntryLine is one of the entry lines of piv.md steps 3 and 5: the script
 // run as the signer's user on path.
@@ -1872,6 +1876,7 @@ func TestCARotationBackendSteps(t *testing.T) {
 			"on every exit status", "only after the shred", "copy-on-write", "after a refused prepare", "did not run to its end",
 			"Step 3 writes both files the same way",
 			"The fourth line asks for the key twice", "only after the fourth has printed `written:`",
+			"a line pasted together with the fourth would be read as the key",
 		})
 		// Step 3's root form is no longer an exception that step 5 excuses,
 		// and the key is no longer typed into a bare cat.
@@ -1880,6 +1885,7 @@ func TestCARotationBackendSteps(t *testing.T) {
 			{"for the first setup only", `still says that step 3's root form is "for the first setup only"`},
 			{"the `cat` of the fourth line", "still tells the operator to paste the key into the `cat` of the fourth line"},
 			{"end it with Ctrl-D", "still tells the operator to end the entry with Ctrl-D"},
+			{"in one block run on the signer host", "still says that the block is run as one block on the signer host"},
 		} {
 			if strings.Contains(flat, old.phrase) {
 				t.Errorf("piv.md step 5 %s", old.msg)
@@ -1938,11 +1944,14 @@ func TestCARotationBackendSteps(t *testing.T) {
 		holds(t, "piv.md step 3", step3, []string{
 			"It does not check the owner", "Root creates only the directory",
 			"The terminal's echo is off while it asks",
-			"The file is written only when both entries are equal and not empty",
+			"The file is written only when both entries are equal",
+			"an empty line is ignored",
+			"enter nothing more, and run the line again",
 			"It refuses a path that already exists, whatever it is, before it asks",
 			"Nothing is written as root below the signer's directory",
 			"no file with the key lies in a working directory of the signer host",
 			"A recorder of the terminal's input still sees them",
+			"treat a secret that reached the prompt as exposed",
 		})
 	})
 	t.Run("piv_generation_slots_rule", func(t *testing.T) {
