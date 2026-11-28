@@ -243,7 +243,9 @@ The signer reads the PIN and the management key only from files, never from
 the command line. Both must be regular files (not symlinks) with mode 0600
 or stricter: the backend refuses a file with any group or other permission
 bit. It does not check the owner, so write the files as the signer's user,
-on the signer host. Root creates only the directory:
+on the signer host. Turn the shell's history off first (`set +o history`
+in bash), so that a secret that reaches the shell's prompt by mistake is
+not kept in it. Root creates only the directory:
 
 ```
 sudo install -d -o keyroster-signer -g keyroster-signer -m 0700 /etc/keyroster-signer/piv
@@ -272,9 +274,11 @@ terminal's input still sees them (sudo's I/O log does with `log_input`):
 run this step, and step 5's block, in a session that no such recorder
 follows. A secret entered at the shell's prompt instead (after
 `nothing written`, or from a paste that held more than the secret) is
-shown, run as a command and kept in the shell's history: turn the history
-off first (`set +o history` in bash), and treat a secret that reached the
-prompt as exposed, with a new PIN or a new management key (step 1).
+shown and run as a command, and kept in the shell's history unless the
+history is off. Treat a secret that reached the prompt as exposed: change
+it on the card with step 1's commands (they ask for the current PIN or
+key: enter the current one, not the default), and use the new one from
+then on.
 
 The PIN file holds the PIN on one line. The management key file holds the
 key in hex (16, 24 or 32 bytes).
@@ -329,7 +333,9 @@ UNVERIFIED.
 
 `ca-rotate prepare` and `ca-rotate retire-key` write to the card, so a
 CA rotation brings the key back for the one command and takes it out
-again, with one block of five lines, run one at a time on the signer host:
+again. Turn the shell's history off first, as in step 3 (`set +o history`
+in bash), then run this block of five lines, one at a time, on the signer
+host:
 
 ```
 sudo systemctl stop keyroster-signer.service
@@ -344,10 +350,12 @@ sudo runuser -u keyroster-signer -- keyroster-signer ca-rotate <arguments> --sta
 one at a time: a line pasted together with the fourth would be read as the
 key. The fourth line asks for the key twice with the terminal's echo off,
 as step 3 does: paste it when `enter:` is the last thing on the screen and
-again when `again:` is. Go on to the last line only after the fourth has
-printed `written:` and the path; after `nothing written`, enter nothing
-more and run the fourth line again. The path is the one ca-init stored, so
-no `--backend-opt` is needed. The shred runs on every exit status of the
+again when `again:` is, and press Enter after each unless the paste ended
+the line itself. Go on to the last line only after the fourth has printed
+`written:` and the path; after `nothing written`, enter nothing more and
+run the fourth line again. Treat a key that reached the shell's prompt as
+exposed, as step 3 says. The path is the one ca-init stored, so no
+`--backend-opt` is needed. The shred runs on every exit status of the
 command, so the key
 leaves the host whatever prepare or retire-key returned. The signer is
 started only after the shred, and only when the command exited 0:
