@@ -107,7 +107,7 @@ in it:
 ```
 sudo install -d -o keyroster-signer -g keyroster-signer -m 0700 /etc/keyroster-signer
 sudo runuser -u keyroster-signer -- sh -c 'umask 077 && set -C && [ ! -e "$1" ] && [ ! -L "$1" ] && trap "stty echo" EXIT && trap "exit 1" HUP INT QUIT TERM && trap "" TSTP && stty -echo && printf "enter: " >&2 && a= && while [ -z "$a" ]; do IFS= read -r a || break; done && [ -n "$a" ] && printf "\nagain: " >&2 && b= && while [ -z "$b" ]; do IFS= read -r b || break; done && printf "\n" >&2 && [ "$a" = "$b" ] && printf "%s\n" "$a" >"$1" && printf "written: %s\n" "$1" >&2 || { printf "nothing written\n" >&2; exit 1; }' sh /etc/keyroster-signer/token-pin
-sudo runuser -u keyroster-signer -- sh -c 'umask 077 && set -C && printf "%s\n" "#!/bin/sh" "exec cat /etc/keyroster-signer/token-pin" >"$1" && chmod 0700 "$1"' sh /etc/keyroster-signer/askpass.sh
+sudo runuser -u keyroster-signer -- sh -c 'umask 077 && set -C && [ ! -e "$1" ] && [ ! -L "$1" ] && printf "%s\n" "#!/bin/sh" "exec cat /etc/keyroster-signer/token-pin" >"$1" && chmod 0700 "$1" && printf "written: %s\n" "$1" >&2 || { printf "nothing written\n" >&2; exit 1; }' sh /etc/keyroster-signer/askpass.sh
 ```
 
 Run the lines one at a time. The second is the entry line of step 3 of
@@ -116,9 +116,11 @@ terminal's echo off, writes the file (mode 0600) only when both entries are
 equal, and refuses a path that already exists. What that step says about
 entering a secret, and about a secret that reached the shell's prompt,
 holds here too. The third line writes the askpass script (mode 0700) and
-refuses an existing file. To replace either file, remove it first as the
-signer's user (`sudo runuser -u keyroster-signer -- rm -f` and the file's
-path). Nothing is written as root below the signer's directory.
+prints `written:` and its path. It refuses a path that already exists,
+whatever it is, before it opens it, and prints `nothing written`. To
+replace either file, remove it first as the signer's user
+(`sudo runuser -u keyroster-signer -- rm -f` and the file's path). Nothing
+is written as root below the signer's directory.
 
 The PIN then reaches `ssh-add` only through `SSH_ASKPASS`: it never appears
 in a command line, a shell history or a log.
