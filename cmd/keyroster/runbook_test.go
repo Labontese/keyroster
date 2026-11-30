@@ -1673,6 +1673,19 @@ const pivInstallDirLine = "sudo install -d -o keyroster-signer -g keyroster-sign
 // refuses unless the calling user owns it with mode 0700.
 const pivStateDirLine = "sudo install -d -o keyroster-signer -g keyroster-signer -m 0700 /var/lib/keyroster-signer"
 
+// pkcs11AskpassScript is the script that step 2 of docs/backends/pkcs11.md
+// carries word for word, in the third line of its block, `sudo runuser -u
+// keyroster-signer -- sh -c '<script>' sh /etc/keyroster-signer/askpass.sh`,
+// to write the askpass script that ssh-add runs as SSH_ASKPASS. As the
+// signer's user it creates the file new, with umask 077 and noclobber, so
+// that an existing path of any kind (a link to nothing included) is refused
+// and nothing is written through a link; it writes exactly two lines, `#!/bin/sh`
+// and `exec cat /etc/keyroster-signer/token-pin` (the file that the second
+// line of the block writes), and sets mode 0700. It holds no apostrophe, so
+// that it stays inside the single quotes of that line. TestPKCS11AskpassScript
+// runs it with the system's sh.
+const pkcs11AskpassScript = `umask 077 && set -C && printf "%s\n" "#!/bin/sh" "exec cat /etc/keyroster-signer/token-pin" >"$1" && chmod 0700 "$1"` //nolint:gosec // G101: a shell script, not a credential
+
 // pivMgmtKeyBlock is the management key's round trip of docs/backends/piv.md
 // step 5, word for word, as five consecutive lines of one fenced block: it
 // stops the signer, places the key at the stored path as the signer's
