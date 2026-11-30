@@ -1678,14 +1678,18 @@ const pivStateDirLine = "sudo install -d -o keyroster-signer -g keyroster-signer
 // carries word for word, in the third line of its block, `sudo runuser -u
 // keyroster-signer -- sh -c '<script>' sh /etc/keyroster-signer/askpass.sh`,
 // to write the askpass script that ssh-add runs as SSH_ASKPASS. As the
-// signer's user it creates the file new, with umask 077 and noclobber, so
-// that an existing path of any kind (a link to nothing included) is refused
-// and nothing is written through a link; it writes exactly two lines, `#!/bin/sh`
-// and `exec cat /etc/keyroster-signer/token-pin` (the file that the second
-// line of the block writes), and sets mode 0700. It holds no apostrophe, so
-// that it stays inside the single quotes of that line. TestPKCS11AskpassScript
-// runs it with the system's sh.
-const pkcs11AskpassScript = `umask 077 && set -C && printf "%s\n" "#!/bin/sh" "exec cat /etc/keyroster-signer/token-pin" >"$1" && chmod 0700 "$1"` //nolint:gosec // G101: a shell script, not a credential
+// signer's user, with umask 077, it refuses a path that already exists,
+// whatever it is (a link to nothing, a FIFO and a link to a FIFO included),
+// with the two tests `[ ! -e "$1" ] && [ ! -L "$1" ]` before the redirection
+// opens the path; noclobber (set -C) stays for a path that appears between
+// the tests and the redirection, which no test distinguishes. Otherwise it
+// writes exactly two lines, `#!/bin/sh` and `exec cat
+// /etc/keyroster-signer/token-pin` (the file that the second line of the
+// block writes), sets mode 0700 and prints `written:` and the path on
+// stderr; a refusal or a failure prints `nothing written` and exits 1. It
+// holds no apostrophe, so that it stays inside the single quotes of that
+// line. TestPKCS11AskpassScript runs it with the system's sh.
+const pkcs11AskpassScript = `umask 077 && set -C && [ ! -e "$1" ] && [ ! -L "$1" ] && printf "%s\n" "#!/bin/sh" "exec cat /etc/keyroster-signer/token-pin" >"$1" && chmod 0700 "$1" && printf "written: %s\n" "$1" >&2 || { printf "nothing written\n" >&2; exit 1; }` //nolint:gosec // G101: a shell script, not a credential
 
 // pkcs11InstallDirLine is the one line of pkcs11.md step 2 that root runs: it
 // creates the signer's directory for the PIN file and the askpass script.
