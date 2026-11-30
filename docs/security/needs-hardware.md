@@ -25,6 +25,10 @@ as is; run the same flow by hand.
       key pairs (user-ca, host-ca, machine-ca, ops, log), a dedicated
       `ssh-agent` with `-P` allowing only `yubihsm_pkcs11.so`, and
       `ssh-add -s`.
+- [ ] The lines of pkcs11.md steps 2, 4 and 5 as written, through `sudo
+      runuser -u keyroster-signer`: the PIN entered into its file with the
+      echo off, the askpass script, `ssh-add -s` against the signer's
+      agent, and `ca-init` on the state directory that root creates.
 - [ ] Repeat with P-256 keys, and with Ed25519 keys in an `ssh-agent` 10.1 or
       newer.
 - [ ] Run the steps that `test/e2e/pkcs11_test.go` automates, in order:
