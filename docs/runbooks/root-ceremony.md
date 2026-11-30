@@ -106,9 +106,14 @@ On the signer host, which has a network but no root key:
    The lines are in section 4 of [signer-install.md](signer-install.md)
    for the TPM backend, in step 4 of [piv.md](../backends/piv.md) for a
    YubiKey and in step 5 of [pkcs11.md](../backends/pkcs11.md) for a
-   PKCS#11 token. Then copy `ca-pubkeys.json` to the transfer USB as the
-   signer's user, with the `cat` line of section 4 of signer-install.md,
-   in a root shell.
+   PKCS#11 token. With another backend (a software key, see
+   [custody.md](../security/custody.md), or plain keys in the signer's
+   agent, for test and development only), use the lines of section 4 of
+   signer-install.md with that backend's own `--backend`, `--backend-opt`
+   and `--key` arguments in place of `--backend tpm`, and without the
+   group options `-g keyroster-signer -G tss`. Then copy `ca-pubkeys.json`
+   to the transfer USB as the signer's user, with the `cat` line of
+   section 4 of signer-install.md, in a root shell.
 
 2. Write the genesis policy. Each `--admin` names an admin's SSH public key
    whose signature may authorize issuance. An admin key must not be a root
