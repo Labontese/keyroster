@@ -1706,8 +1706,30 @@ func pkcs11AskpassLine() string {
 // directory through openState: ca-init, install-bundle and ca-rotate.
 var signerStateCommand = regexp.MustCompile(`^(?:sudo )?keyroster-signer (?:ca-init|install-bundle|ca-rotate)(?: |$)`)
 
-// bareSignerCommands returns every command of text's fenced blocks (backslash
-// continuations joined) that begins, after its leading blanks, with
+// shellJoinContinued joins the lines of a fenced block as the shell does: a
+// line continues on the next only when its last byte is a backslash, so after
+// a backslash and a blank the command ends and the next line is a command of
+// its own. Runs of white space are collapsed, as joinContinued does, which
+// trims a line's end first and so joins what the shell does not.
+func shellJoinContinued(lines []string) []string {
+	var joined []string
+	cur := ""
+	for _, l := range lines {
+		if strings.HasSuffix(l, `\`) {
+			cur += strings.TrimSuffix(l, `\`) + " "
+			continue
+		}
+		joined = append(joined, strings.Join(strings.Fields(cur+l), " "))
+		cur = ""
+	}
+	if cur != "" {
+		joined = append(joined, strings.Join(strings.Fields(cur), " "))
+	}
+	return joined
+}
+
+// bareSignerCommands returns every command of text's fenced blocks (lines
+// joined by shellJoinContinued) that begins, after its leading blanks, with
 // `keyroster-signer ` or `sudo keyroster-signer ` and one of the
 // subcommands ca-init, install-bundle and ca-rotate. Those open the state
 // directory through openState, which refuses a directory that the calling
@@ -1717,7 +1739,7 @@ var signerStateCommand = regexp.MustCompile(`^(?:sudo )?keyroster-signer (?:ca-i
 func bareSignerCommands(text string) []string {
 	var out []string
 	for _, b := range fencedBlocks(text) {
-		for _, c := range joinContinued(b) {
+		for _, c := range shellJoinContinued(b) {
 			if signerStateCommand.MatchString(strings.TrimLeft(c, " \t")) {
 				out = append(out, c)
 			}
@@ -2289,13 +2311,17 @@ func TestCARotationBackendSteps(t *testing.T) {
 		if !strings.Contains(pkcs11AskpassScript, "exec cat /etc/keyroster-signer/token-pin") {
 			t.Error("the askpass script of step 2's third line no longer prints /etc/keyroster-signer/token-pin, the file that the second line writes")
 		}
+		if !strings.Contains(pkcs11AskpassScript, `[ ! -e "$1" ] && [ ! -L "$1" ] && printf`) {
+			t.Error("the askpass script of step 2's third line no longer tests `[ ! -e \"$1\" ] && [ ! -L \"$1\" ]` before the redirection, so the guide's sentence that it refuses a path that already exists, whatever it is, before it opens it is no longer true")
+		}
 		holds(t, "pkcs11.md step 2", step2, []string{
 			"Both belong to the signer's user and are written as that user: root creates only the directory",
 			"Turn the shell's history off first",
 			"asks for the PIN twice with the terminal's echo off",
 			"writes the file (mode 0600) only when both entries are equal",
 			"refuses a path that already exists",
-			"The third line writes the askpass script (mode 0700) and refuses an existing file",
+			"The third line writes the askpass script (mode 0700) and prints `written:` and its path",
+			"It refuses a path that already exists, whatever it is, before it opens it, and prints `nothing written`",
 			"remove it first as the signer's user",
 			"Nothing is written as root below the signer's directory",
 			"only through `SSH_ASKPASS`",
@@ -2425,6 +2451,9 @@ func TestCARotationBackendSteps(t *testing.T) {
 			"step 4 of [piv.md](../backends/piv.md) for a YubiKey",
 			"step 5 of [pkcs11.md](../backends/pkcs11.md) for a PKCS#11 token",
 			"with the `cat` line of section 4 of signer-install.md, in a root shell",
+			"With another backend (a software key, see [custody.md](../security/custody.md), or plain keys in the signer's agent, for test and development only)",
+			"use the lines of section 4 of signer-install.md with that backend's own `--backend`, `--backend-opt` and `--key` arguments in place of `--backend tpm`",
+			"and without the group options `-g keyroster-signer -G tss`",
 		})
 		if strings.Contains(two, "arrive with plan") {
 			t.Error("root-ceremony.md section 2 still says that the signer's commands `arrive with plan` 01-07, although they exist")
@@ -2462,6 +2491,31 @@ func TestCARotationBackendSteps(t *testing.T) {
 		if pk := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "pkcs11.md"))); !hasLine(pk, "### 5. Initialise the CA") {
 			t.Error("root-ceremony.md section 2 points to step 5 of pkcs11.md, which has no heading `### 5. Initialise the CA`")
 		}
+		// The sentence on the other backends rests on three facts of two
+		// other documents.
+		custody := normalizeSpace(string(readTestFile(t, filepath.Join("..", "..", "docs", "security", "custody.md"))))
+		if !strings.Contains(custody, "--backend software --backend-opt passphrase-file=FILE") {
+			t.Error("root-ceremony.md section 2 sends a software key to custody.md, which no longer shows `--backend software --backend-opt passphrase-file=FILE`")
+		}
+		si := signerInstall(t)
+		sec4 := window(t, si, &signingSection{id: "si_4", file: "signer-install.md",
+			section: "4. Create the state directory and the CA keys in the TPM"})
+		if !strings.Contains(sec4, "--backend tpm") {
+			t.Error("root-ceremony.md section 2 tells the reader to use another backend's arguments in place of `--backend tpm`, which section 4 of signer-install.md no longer holds")
+		}
+		warns := 0
+		for _, l := range strings.Split(si, "\n") {
+			if !strings.Contains(l, "WARN software_key_in_agent") {
+				continue
+			}
+			warns++
+			if !strings.Contains(l, "Test and development only") {
+				t.Errorf("root-ceremony.md section 2 calls plain keys in the signer's agent `for test and development only`, which signer-install.md's doctor table no longer says: %s", strings.TrimSpace(l))
+			}
+		}
+		if warns != 1 {
+			t.Errorf("root-ceremony.md section 2 relies on one line of signer-install.md for `WARN software_key_in_agent`, which now has %d such lines", warns)
+		}
 		signerInstallPointers(t, "root-ceremony.md")
 	})
 	t.Run("signer_commands_name_the_user", func(t *testing.T) {
@@ -2479,6 +2533,7 @@ func TestCARotationBackendSteps(t *testing.T) {
 			{"ca-rotate with its arguments", fence("keyroster-signer ca-rotate prepare --state-dir /var/lib/keyroster-signer --role user"), 1},
 			{"install-bundle under sudo", fence("sudo keyroster-signer install-bundle --state-dir X"), 1},
 			{"ca-init on a continued line after runuser", fence(`runuser -u keyroster-signer -- \`, "  keyroster-signer ca-init --state-dir X --backend tpm"), 0},
+			{"ca-init on the line after a backslash and a blank", fence("runuser -u keyroster-signer -- \\ ", "  keyroster-signer ca-init --state-dir X --backend tpm"), 1},
 		} {
 			if got := bareSignerCommands(c.text); len(got) != c.want {
 				t.Errorf("bareSignerCommands on %s returns %q, want %d result(s)", c.name, got, c.want)
