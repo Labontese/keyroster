@@ -96,17 +96,19 @@ tests).
 
 ## 2. Prepare the CA public keys and the genesis policy (signer host)
 
-On the signer host, which has a network but no root key (the
-`keyroster-signer ca-init` and `install-bundle` commands arrive with plan
-01-07):
+On the signer host, which has a network but no root key:
 
 1. Initialise the CA keys. `ca-init` creates (or selects) the user, host,
    machine, ops and log keys in the signer's keystore and writes their
-   public keys, algorithms and custody to `ca-pubkeys.json`:
-
-   ```
-   keyroster-signer ca-init --state-dir /var/lib/keyroster-signer --backend <backend> --out /media/transfer/ca-pubkeys.json
-   ```
+   public keys, algorithms and custody to `ca-pubkeys.json` in the state
+   directory. It refuses a state directory that the calling user does not
+   own, so it runs as the signer's user, on a directory that root creates.
+   The lines are in section 4 of [signer-install.md](signer-install.md)
+   for the TPM backend, in step 4 of [piv.md](../backends/piv.md) for a
+   YubiKey and in step 5 of [pkcs11.md](../backends/pkcs11.md) for a
+   PKCS#11 token. Then copy `ca-pubkeys.json` to the transfer USB as the
+   signer's user, with the `cat` line of section 4 of signer-install.md,
+   in a root shell.
 
 2. Write the genesis policy. Each `--admin` names an admin's SSH public key
    whose signature may authorize issuance. An admin key must not be a root
@@ -253,13 +255,13 @@ must print nothing.
 ## 6. Install the bundle on the signer host
 
 Move the transfer USB to the signer host and install the bundle, pinning the
-root fingerprints **from the paper**, not from a file on the USB:
-
-```
-keyroster-signer install-bundle --state-dir /var/lib/keyroster-signer \
-  --pin SHA256:<A from paper> --pin SHA256:<B from paper> --threshold 1 \
-  --bundle /media/transfer/ceremony/bundle.json --policy /media/transfer/ceremony/policy.json
-```
+root fingerprints **from the paper**, not from a file on the USB.
+`install-bundle` refuses a state directory that the calling user does not
+own, so it runs as the signer's user, on copies of the four files that this
+user made: use the block of section 6 of
+[signer-install.md](signer-install.md), in a root shell. Its last command
+carries the group options `-g keyroster-signer -G tss`, which are for the
+TPM backend only: leave them out with another backend.
 
 The signer verifies the bundle and policy against the pins and logs the
 install as its first audit entry. Record the install time in the transcript.
