@@ -87,3 +87,50 @@ Blocks P0 and P2 to P5 rewrite pkcs11.md, blocks R2 and R6 rewrite root-ceremony
 </task>
 
 </tasks>
+
+<second_round>
+Three changes on top of the first round's head (2bf3447). The commits, the pins and the mutants are in the form of the first round.
+
+- The line of docs/backends/pkcs11.md step 2 that writes the askpass script relied on noclobber alone, which refuses an existing regular file and a link to nothing but not a FIFO or a link to a FIFO. It gets `[ ! -e "$1" ] && [ ! -L "$1" ]` in front of the redirection, as the entry line beside it has, and prints `written:` and the path or `nothing written`. The constant `pkcs11AskpassScript`, its comment, `TestPKCS11AskpassScript` (a deadline of 10 seconds, exact stderr, new leaves `existing_fifo` and `link_to_fifo`), the paragraph after the block and the pin of `pkcs11_step_2_files` follow.
+- Section 2 step 1 of docs/runbooks/root-ceremony.md gets one sentence for the backends that have no guide (a software key, plain keys in the signer's agent), with new phrases and target checks in `root_ceremony_signer_host`.
+- `bareSignerCommands` joins a line with the next only where the backslash is the line's last byte, as the shell does, with a fourth literal in `signer_commands_name_the_user`. `joinContinued` is unchanged.
+</second_round>
+
+<second_round_tasks>
+
+<task type="auto" tdd="true">
+  <name>Task 8 (T2): the constant and its test</name>
+  <files>cmd/keyroster/runbook_test.go, cmd/keyroster/pkcs11script_unix_test.go</files>
+  <action>The new script, the comment of the constant and the script test with its two FIFO leaves, as above. The pin of the guide's line follows in R2, so this commit leaves `pkcs11_step_2_files` red until W3.</action>
+  <verify><automated>bash scripts/linux.sh 'exec 2>&1; go vet ./cmd/keyroster/ && go test -count=1 -timeout 5m -v -run "^TestPKCS11AskpassScript$" ./cmd/keyroster/'</automated></verify>
+</task>
+
+<task type="auto" tdd="true">
+  <name>Task 9 (R2): the pins, RED first</name>
+  <files>cmd/keyroster/runbook_test.go</files>
+  <action>Two phrases for `pkcs11_step_2_files` and the check on the constant, three phrases and three target checks for `root_ceremony_signer_host`, `shellJoinContinued` and the fourth literal of `signer_commands_name_the_user`. The RED is run from a detached worktree of this commit outside the repository: the parent, `pkcs11_step_2_files` and `root_ceremony_signer_host` fail, and nothing else.</action>
+  <verify><automated>bash scripts/linux.sh 'exec 2>&1; go vet ./cmd/keyroster/ && go test -count=1 -timeout 5m -v -run "^(TestCARotationBackendSteps|TestSecurityDocs|TestPKCS11AskpassScript|TestPIVSecretEntryScript)$" ./cmd/keyroster/'</automated></verify>
+</task>
+
+<task type="auto">
+  <name>Task 10 (W3, W4): the two documents</name>
+  <files>docs/backends/pkcs11.md, docs/runbooks/root-ceremony.md</files>
+  <action>W3: the third line of step 2's block and the paragraph after it. W4: step 1 of section 2. Each by a script that asserts the old text occurs exactly once.</action>
+  <verify><automated>bash scripts/linux.sh 'exec 2>&1; go test -count=1 -timeout 5m -v -run "^(TestCARotationBackendSteps|TestSecurityDocs|TestPKCS11AskpassScript|TestPIVSecretEntryScript)$" ./cmd/keyroster/'</automated></verify>
+</task>
+
+<task type="auto">
+  <name>Task 11: mutants K1 to K28 on the final tree, the gates</name>
+  <files>docs/backends/pkcs11.md, docs/runbooks/root-ceremony.md, docs/runbooks/signer-install.md, deploy/systemd/keyroster-signer-agent.service, cmd/keyroster/runbook_test.go</files>
+  <action>K1 to K28, each an exact replacement asserted to occur once, the narrow run failing with the named leaves and no other, then the restore and the sha256 comparison. Then the narrow run, the race test of the package, vet, gofmt, golangci-lint under linux, windows and darwin, and the two firewall scripts.</action>
+  <verify><automated>bash scripts/dep-firewall.sh && bash scripts/testonly-firewall.sh</automated></verify>
+</task>
+
+<task type="auto">
+  <name>Task 12 (C3): the record</name>
+  <files>.planning/quick/261130-cai-pkcs11-ceremony-ca-init/261130-cai-SUMMARY.md</files>
+  <action>The SUMMARY gets a section for the second round, and the first round's text is corrected where the second round changed it.</action>
+  <verify><automated>git show --stat HEAD</automated></verify>
+</task>
+
+</second_round_tasks>
