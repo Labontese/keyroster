@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1673,6 +1674,80 @@ const pivInstallDirLine = "sudo install -d -o keyroster-signer -g keyroster-sign
 // refuses unless the calling user owns it with mode 0700.
 const pivStateDirLine = "sudo install -d -o keyroster-signer -g keyroster-signer -m 0700 /var/lib/keyroster-signer"
 
+// pkcs11AskpassScript is the script that step 2 of docs/backends/pkcs11.md
+// carries word for word, in the third line of its block, `sudo runuser -u
+// keyroster-signer -- sh -c '<script>' sh /etc/keyroster-signer/askpass.sh`,
+// to write the askpass script that ssh-add runs as SSH_ASKPASS. As the
+// signer's user, with umask 077, it refuses a path that already exists,
+// whatever it is (a link to nothing, a FIFO and a link to a FIFO included),
+// with the two tests `[ ! -e "$1" ] && [ ! -L "$1" ]` before the redirection
+// opens the path; noclobber (set -C) stays for a path that appears between
+// the tests and the redirection, which no test distinguishes. Otherwise it
+// writes exactly two lines, `#!/bin/sh` and `exec cat
+// /etc/keyroster-signer/token-pin` (the file that the second line of the
+// block writes), sets mode 0700 and prints `written:` and the path on
+// stderr; a refusal or a failure prints `nothing written` and exits 1. It
+// holds no apostrophe, so that it stays inside the single quotes of that
+// line. TestPKCS11AskpassScript runs it with the system's sh.
+const pkcs11AskpassScript = `umask 077 && set -C && [ ! -e "$1" ] && [ ! -L "$1" ] && printf "%s\n" "#!/bin/sh" "exec cat /etc/keyroster-signer/token-pin" >"$1" && chmod 0700 "$1" && printf "written: %s\n" "$1" >&2 || { printf "nothing written\n" >&2; exit 1; }` //nolint:gosec // G101: a shell script, not a credential
+
+// pkcs11InstallDirLine is the one line of pkcs11.md step 2 that root runs: it
+// creates the signer's directory for the PIN file and the askpass script.
+const pkcs11InstallDirLine = "sudo install -d -o keyroster-signer -g keyroster-signer -m 0700 /etc/keyroster-signer"
+
+// pkcs11AskpassLine is the third line of pkcs11.md step 2: the script that
+// writes the askpass script, run as the signer's user on its path.
+func pkcs11AskpassLine() string {
+	return "sudo runuser -u keyroster-signer -- sh -c '" + pkcs11AskpassScript + "' sh /etc/keyroster-signer/askpass.sh"
+}
+
+// signerStateCommand matches a command that begins with keyroster-signer, or
+// sudo keyroster-signer, and one of the subcommands that open the state
+// directory through openState: ca-init, install-bundle and ca-rotate.
+var signerStateCommand = regexp.MustCompile(`^(?:sudo )?keyroster-signer (?:ca-init|install-bundle|ca-rotate)(?: |$)`)
+
+// shellJoinContinued joins the lines of a fenced block as the shell does: a
+// line continues on the next only when its last byte is a backslash, so after
+// a backslash and a blank the command ends and the next line is a command of
+// its own. Runs of white space are collapsed, as joinContinued does, which
+// trims a line's end first and so joins what the shell does not.
+func shellJoinContinued(lines []string) []string {
+	var joined []string
+	cur := ""
+	for _, l := range lines {
+		if strings.HasSuffix(l, `\`) {
+			cur += strings.TrimSuffix(l, `\`) + " "
+			continue
+		}
+		joined = append(joined, strings.Join(strings.Fields(cur+l), " "))
+		cur = ""
+	}
+	if cur != "" {
+		joined = append(joined, strings.Join(strings.Fields(cur), " "))
+	}
+	return joined
+}
+
+// bareSignerCommands returns every command of text's fenced blocks (lines
+// joined by shellJoinContinued) that begins, after its leading blanks, with
+// `keyroster-signer ` or `sudo keyroster-signer ` and one of the
+// subcommands ca-init, install-bundle and ca-rotate. Those open the state
+// directory through openState, which refuses a directory that the calling
+// user does not own, so such a command fails for an administrator and for
+// root: a guide runs it as the signer's user (`runuser -u keyroster-signer`)
+// on a directory that root creates.
+func bareSignerCommands(text string) []string {
+	var out []string
+	for _, b := range fencedBlocks(text) {
+		for _, c := range shellJoinContinued(b) {
+			if signerStateCommand.MatchString(strings.TrimLeft(c, " \t")) {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
 // pivMgmtKeyBlock is the management key's round trip of docs/backends/piv.md
 // step 5, word for word, as five consecutive lines of one fenced block: it
 // stops the signer, places the key at the stored path as the signer's
@@ -1758,7 +1833,12 @@ func pivMgmtKeyBlockProblems(win string) []string {
 // abort's removal paths, what doctor shows on piv, and when a restore lets
 // an unrecorded generation key go are pinned where each is stated, and so
 // is the sentence of signer-install.md's tpm paragraph on what the console
-// texts say about an unrecorded key file after a restore.
+// texts say about an unrecorded key file after a restore. pkcs11.md steps 2,
+// 4 and 5 write the PIN files, run ssh-add and run ca-init as the signer's
+// user, root-ceremony.md sections 2 and 6 send the reader to the lines that
+// do, and no Markdown file below docs/ shows ca-init, install-bundle or
+// ca-rotate as a bare command, which fails for a user that does not own the
+// state directory.
 func TestCARotationBackendSteps(t *testing.T) {
 	window := func(t *testing.T, data string, e *signingSection) string {
 		t.Helper()
@@ -1780,6 +1860,37 @@ func TestCARotationBackendSteps(t *testing.T) {
 	signerInstall := func(t *testing.T) string {
 		t.Helper()
 		return string(readTestFile(t, filepath.Join("..", "..", "docs", "runbooks", "signer-install.md")))
+	}
+	// signerInstallPointers checks the two targets in signer-install.md that
+	// the last step of a guide points to (who names the guide, and begins
+	// every message): one `cat` line in section 4 and one fenced block in
+	// section 6, whose command carries the group options that the guide
+	// tells the reader to leave out with another backend than the TPM.
+	signerInstallPointers := func(t *testing.T, who string) {
+		t.Helper()
+		si := signerInstall(t)
+		sec4 := window(t, si, &signingSection{id: "si_4", file: "signer-install.md",
+			section: "4. Create the state directory and the CA keys in the TPM"})
+		cats := 0
+		for _, l := range strings.Split(sec4, "\n") {
+			if strings.Contains(l, "cat /var/lib/keyroster-signer/ca-pubkeys.json >") {
+				cats++
+			}
+		}
+		if cats != 1 {
+			t.Errorf("%s points to the `cat` line of signer-install.md's section 4, which now holds %d such lines, want 1", who, cats)
+		}
+		sec6 := window(t, si, &signingSection{id: "si_6", file: "signer-install.md", section: "6. Install the bundle"})
+		if blocks6 := fencedBlocks(sec6); len(blocks6) != 1 {
+			t.Errorf("%s points to the block of signer-install.md's section 6, which now holds %d fenced blocks, want 1", who, len(blocks6))
+		} else {
+			block6 := strings.Join(blocks6[0], "\n")
+			for _, want := range []string{"-g keyroster-signer -G tss", "keyroster-signer install-bundle"} {
+				if !strings.Contains(block6, want) {
+					t.Errorf("%s points to the block of signer-install.md's section 6, which no longer holds %q", who, want)
+				}
+			}
+		}
 	}
 	t.Run("prepare_per_backend", func(t *testing.T) {
 		win := window(t, caRotationRunbook(t), &signingSection{id: "prepare", file: "ca-rotation.md", section: "1. Prepare the next key"})
@@ -2070,32 +2181,385 @@ func TestCARotationBackendSteps(t *testing.T) {
 		if strings.Contains(normalizeSpace(step4), "also runs as the signer's user (`sudo runuser") {
 			t.Error("piv.md step 4 still gives install-bundle a `sudo` form, although the block of signer-install.md's section 6 that it points to is for a root shell")
 		}
-		// The two pointers into signer-install.md find their targets: one
-		// `cat` line in section 4 and one fenced block in section 6, whose
-		// command carries the group options that step 4 tells the reader to
-		// leave out.
+		signerInstallPointers(t, "piv.md step 4")
+	})
+	t.Run("pkcs11_user_and_unit", func(t *testing.T) {
+		// The guide's user is the user of the shipped units, and its step 3
+		// describes the shipped agent unit: each check reads the file that
+		// the sentence it guards is about.
+		data := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "pkcs11.md")))
+		intro := window(t, data, &signingSection{id: "setup", file: "pkcs11.md", section: "Setup", start: "## Setup", end: "### 1. Prepare the token"})
+		holds(t, "the introduction to pkcs11.md's Setup", intro, []string{
+			"The OS user that runs `keyroster-signer` is `keyroster-signer`, the user of the shipped units",
+			"which `deploy/sysusers.d/keyroster.conf` creates",
+			"install the binary and that user",
+			"written for an administrator's shell, with `sudo` in front",
+		})
+		if strings.Contains(normalizeSpace(data), "`signer` is the OS user") {
+			t.Error("pkcs11.md still calls the OS user `signer` (a placeholder) instead of `keyroster-signer`, the user of the shipped units")
+		}
+		for _, b := range fencedBlocks(data) {
+			for _, l := range b {
+				for _, old := range []string{"-o signer", "-g signer", "signer:signer"} {
+					if strings.Contains(l, old) {
+						t.Errorf("pkcs11.md shows the placeholder user `signer` in a command (%q), not `keyroster-signer`: %s", old, strings.TrimSpace(l))
+					}
+				}
+			}
+		}
+		sysusers := string(readTestFile(t, filepath.Join("..", "..", "deploy", "sysusers.d", "keyroster.conf")))
+		hasUser := false
+		for _, l := range strings.Split(strings.ReplaceAll(sysusers, "\r\n", "\n"), "\n") {
+			if strings.HasPrefix(l, "u keyroster-signer ") {
+				hasUser = true
+			}
+		}
+		if !hasUser {
+			t.Error("deploy/sysusers.d/keyroster.conf has no line `u keyroster-signer `, so pkcs11.md's sentence that it creates the user of the shipped units is no longer true")
+		}
+		step3 := window(t, data, &signingSection{id: "step_3", file: "pkcs11.md", section: "Setup",
+			start: "### 3. Run a dedicated agent for the signer", end: "### 4. Load the token"})
+		holds(t, "pkcs11.md step 3", step3, []string{
+			"The repository ships a unit for this agent, `deploy/systemd/keyroster-signer-agent.service`",
+			"it runs the agent as `keyroster-signer` on this socket and creates the socket directory",
+			"Its `-P` list names three modules: set it to the one module in use",
+			"The unit sets no `YUBIHSM_PKCS11_CONF`",
+			"No run has loaded a PKCS#11 module through this unit yet (UNVERIFIED",
+			"ssh-agent -D -a /run/keyroster-signer-agent/agent.sock -P MODULE",
+		})
+		if strings.Contains(step3, "Plan 01-13") {
+			t.Error("pkcs11.md step 3 still says that plan 01-13 ships the systemd units, although the agent's unit is in deploy/systemd")
+		}
+		unit := strings.ReplaceAll(string(readTestFile(t, filepath.Join("..", "..", "deploy", "systemd", "keyroster-signer-agent.service"))), "\r\n", "\n")
+		var execs []string
+		hasUnitUser, hasRuntimeDir := false, false
+		for _, l := range strings.Split(unit, "\n") {
+			switch {
+			case l == "User=keyroster-signer":
+				hasUnitUser = true
+			case l == "RuntimeDirectory=keyroster-signer-agent":
+				hasRuntimeDir = true
+			case strings.HasPrefix(l, "ExecStart="):
+				execs = append(execs, l)
+			}
+			if strings.Contains(l, "YUBIHSM_PKCS11_CONF") {
+				t.Errorf("the agent unit sets YUBIHSM_PKCS11_CONF (%s), but pkcs11.md step 3 says that the unit sets none", strings.TrimSpace(l))
+			}
+		}
+		if !hasUnitUser {
+			t.Error("the agent unit has no line `User=keyroster-signer`, but pkcs11.md step 3 says that it runs the agent as `keyroster-signer`")
+		}
+		if !hasRuntimeDir {
+			t.Error("the agent unit has no line `RuntimeDirectory=keyroster-signer-agent`, but pkcs11.md step 3 says that it creates the socket directory")
+		}
+		if len(execs) != 1 {
+			t.Errorf("the agent unit has %d ExecStart= lines, want 1: %q", len(execs), execs)
+		} else {
+			if !strings.Contains(execs[0], " -a /run/keyroster-signer-agent/agent.sock ") {
+				t.Errorf("the agent unit's ExecStart= line does not run the agent on /run/keyroster-signer-agent/agent.sock, the socket that pkcs11.md step 3 names: %s", execs[0])
+			}
+			_, list, found := strings.Cut(execs[0], " -P ")
+			if !found || len(strings.Split(list, ",")) != 3 {
+				t.Errorf("the agent unit's -P list does not name three modules, but pkcs11.md step 3 says that it names three and tells the reader to set it to the one in use: %s", execs[0])
+			}
+		}
+		if !strings.Contains(normalizeSpace(signerInstall(t)), "has still not run anywhere") {
+			t.Error("signer-install.md's banner no longer says that the agent unit's PKCS#11 path `has still not run anywhere`, but pkcs11.md step 3 sends the reader there for the UNVERIFIED label")
+		}
+	})
+	t.Run("pkcs11_step_2_files", func(t *testing.T) {
+		data := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "pkcs11.md")))
+		// Step 2 creates the directory as root and writes both files as the
+		// signer's user: the PIN with the echo-off entry line of piv.md
+		// step 3, the askpass script with pkcs11AskpassScript. Its one fenced
+		// block is compared whole, so that no other line (a root install, a
+		// cat or a chown below the directory) and no other owner passes.
+		step2 := window(t, data, &signingSection{id: "step_2", file: "pkcs11.md", section: "Setup",
+			start: "### 2. Store the PIN for ssh-add", end: "### 3. Run a dedicated agent for the signer"})
+		wantBlock := []string{
+			pkcs11InstallDirLine,
+			pivEntryLine("/etc/keyroster-signer/token-pin"),
+			pkcs11AskpassLine(),
+		}
+		blocks := fencedBlocks(step2)
+		if len(blocks) != 1 {
+			t.Errorf("pkcs11.md step 2 holds %d fenced blocks, want 1", len(blocks))
+		} else {
+			var got []string
+			for _, l := range blocks[0] {
+				got = append(got, strings.TrimLeft(l, " \t"))
+			}
+			if !slices.Equal(got, wantBlock) {
+				t.Errorf("pkcs11.md step 2's block is\n%s\nwant exactly these lines, in order\n%s",
+					strings.Join(got, "\n"), strings.Join(wantBlock, "\n"))
+			}
+		}
+		for _, l := range strings.Split(step2, "\n") {
+			l = strings.TrimSpace(l)
+			for _, p := range []string{"install ", "cat >", "chown ", "chmod "} {
+				if strings.HasPrefix(l, p) {
+					t.Errorf("pkcs11.md step 2 writes a file as root below the signer's directory: %s", l)
+				}
+			}
+			if strings.HasPrefix(l, "sudo install") && l != pkcs11InstallDirLine {
+				t.Errorf("pkcs11.md step 2 installs a file as root below the signer's directory: %s", l)
+			}
+			if strings.Contains(l, "sudoedit") || strings.Contains(l, "with an editor") {
+				t.Errorf("pkcs11.md step 2 edits a file as root below the signer's directory: %s", l)
+			}
+		}
+		if !strings.Contains(pkcs11AskpassScript, "exec cat /etc/keyroster-signer/token-pin") {
+			t.Error("the askpass script of step 2's third line no longer prints /etc/keyroster-signer/token-pin, the file that the second line writes")
+		}
+		if !strings.Contains(pkcs11AskpassScript, `[ ! -e "$1" ] && [ ! -L "$1" ] && printf`) {
+			t.Error("the askpass script of step 2's third line no longer tests `[ ! -e \"$1\" ] && [ ! -L \"$1\" ]` before the redirection, so the guide's sentence that it refuses a path that already exists, whatever it is, before it opens it is no longer true")
+		}
+		holds(t, "pkcs11.md step 2", step2, []string{
+			"Both belong to the signer's user and are written as that user: root creates only the directory",
+			"Turn the shell's history off first",
+			"asks for the PIN twice with the terminal's echo off",
+			"writes the file (mode 0600) only when both entries are equal",
+			"refuses a path that already exists",
+			"The third line writes the askpass script (mode 0700) and prints `written:` and its path",
+			"It refuses a path that already exists, whatever it is, before it opens it, and prints `nothing written`",
+			"remove it first as the signer's user",
+			"Nothing is written as root below the signer's directory",
+			"only through `SSH_ASKPASS`",
+		})
+		// The history advice comes before the lines it is for.
+		flat := normalizeSpace(step2)
+		history, blockStart := strings.Index(flat, "Turn the shell's history off first"), strings.Index(flat, "sudo install -d")
+		if history < 0 || blockStart < 0 || history > blockStart {
+			t.Error("pkcs11.md step 2 gives the history advice after the lines it is for (or not at all): `Turn the shell's history off first` must come before the block")
+		}
+	})
+	t.Run("pkcs11_step_4_load", func(t *testing.T) {
+		data := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "pkcs11.md")))
+		// Step 4 runs both ssh-add commands as the signer's user, which owns
+		// the agent's socket and the askpass script. Its one fenced block is
+		// compared whole.
+		step4 := window(t, data, &signingSection{id: "step_4", file: "pkcs11.md", section: "Setup",
+			start: "### 4. Load the token", end: "### 5. Initialise the CA"})
+		wantBlock := []string{
+			"sudo runuser -u keyroster-signer -- env SSH_AUTH_SOCK=/run/keyroster-signer-agent/agent.sock \\",
+			"SSH_ASKPASS=/etc/keyroster-signer/askpass.sh SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \\",
+			"ssh-add -s MODULE </dev/null",
+			"sudo runuser -u keyroster-signer -- env SSH_AUTH_SOCK=/run/keyroster-signer-agent/agent.sock ssh-add -l -E sha256",
+		}
+		blocks := fencedBlocks(step4)
+		if len(blocks) != 1 {
+			t.Fatalf("pkcs11.md step 4 holds %d fenced blocks, want 1", len(blocks))
+		}
+		var got []string
+		for _, l := range blocks[0] {
+			got = append(got, strings.TrimLeft(l, " \t"))
+		}
+		if !slices.Equal(got, wantBlock) {
+			t.Errorf("pkcs11.md step 4's block is\n%s\nwant exactly these lines, in order\n%s",
+				strings.Join(got, "\n"), strings.Join(wantBlock, "\n"))
+		}
+		// The block's third line is a continued line that begins with
+		// ssh-add by itself: the refusal is on the joined commands.
+		for _, c := range joinContinued(blocks[0]) {
+			if strings.HasPrefix(c, "SSH_AUTH_SOCK=") || strings.HasPrefix(c, "ssh-add") {
+				t.Errorf("pkcs11.md step 4 runs a command as the calling user, who does not own the agent's socket or the askpass script: %s", c)
+			}
+		}
+		line := pkcs11AskpassLine()
+		wantPath := line[strings.LastIndex(line, "' sh ")+len("' sh "):]
+		m := regexp.MustCompile(`SSH_ASKPASS=(\S+)`).FindStringSubmatch(strings.Join(blocks[0], "\n"))
+		if m == nil || m[1] != wantPath {
+			t.Errorf("pkcs11.md step 4 names the askpass script %q, want %q, the path that step 2's third line writes", m, wantPath)
+		}
+		holds(t, "pkcs11.md step 4", step4, []string{
+			"belong to the signer's user, so both commands run as that user",
+		})
+	})
+	t.Run("pkcs11_step_5_ca_init", func(t *testing.T) {
+		data := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "pkcs11.md")))
+		// Step 5 creates the state directory as root and runs ca-init as the
+		// signer's user. Its one fenced block is compared whole, so that no
+		// bare ca-init line (the calling user's, refused unless it owns the
+		// directory) and no other owner or mode in the directory line passes.
+		step5 := window(t, data, &signingSection{id: "step_5", file: "pkcs11.md", section: "Setup", start: "### 5. Initialise the CA"})
+		wantBlock := []string{
+			pivStateDirLine,
+			"sudo runuser -u keyroster-signer -- keyroster-signer ca-init --state-dir /var/lib/keyroster-signer \\",
+			"--backend agent \\",
+			"--backend-opt socket=/run/keyroster-signer-agent/agent.sock \\",
+			"--backend-opt custody=pkcs11-agent \\",
+			"--key user=SHA256:... --key host=SHA256:... --key machine=SHA256:... \\",
+			"--key ops=SHA256:... --key log=SHA256:...",
+		}
+		blocks := fencedBlocks(step5)
+		if len(blocks) != 1 {
+			t.Errorf("pkcs11.md step 5 holds %d fenced blocks, want 1", len(blocks))
+		} else {
+			// Only leading blanks go: a blank after a continuation backslash
+			// ends the command there.
+			var got []string
+			for _, l := range blocks[0] {
+				got = append(got, strings.TrimLeft(l, " \t"))
+			}
+			if !slices.Equal(got, wantBlock) {
+				t.Errorf("pkcs11.md step 5's block is\n%s\nwant exactly these lines, in order\n%s",
+					strings.Join(got, "\n"), strings.Join(wantBlock, "\n"))
+			}
+		}
+		for _, l := range strings.Split(step5, "\n") {
+			l = strings.TrimSpace(l)
+			if strings.HasPrefix(l, "keyroster-signer ca-init") {
+				t.Errorf("pkcs11.md step 5 runs ca-init as the calling user, who does not own the state directory: %s", l)
+			}
+			if strings.HasPrefix(l, "sudo keyroster-signer") {
+				t.Errorf("pkcs11.md step 5 runs keyroster-signer as root, which does not own the state directory: %s", l)
+			}
+		}
+		holds(t, "pkcs11.md step 5", step5, []string{
+			"refuses a state directory that the calling user does not own or whose mode is not 0700",
+			"it does not create one",
+			"Root creates the directory and nothing below it",
+			"It writes `/var/lib/keyroster-signer/ca-pubkeys.json`",
+			"copy the file out as that user, with the `cat` line of section 4",
+			"is written for a root shell (`sudo -i`)",
+			"the shell that opens the file on the medium is yours, not root's",
+			"`install-bundle` also runs as the signer's user, with the block of that runbook's section 6",
+			"which are for the TPM backend only",
+			"Pin every role to its key by fingerprint",
+			"the signer's user, which owns the agent's socket, runs `ca-init`",
+			"A second run is refused and changes nothing",
+		})
+		if strings.Contains(normalizeSpace(step5), "also runs as the signer's user (`sudo runuser") {
+			t.Error("pkcs11.md step 5 still gives install-bundle a `sudo` form, although the block of signer-install.md's section 6 that it points to is for a root shell")
+		}
+		signerInstallPointers(t, "pkcs11.md step 5")
+	})
+	t.Run("root_ceremony_signer_host", func(t *testing.T) {
+		// Sections 2 and 6 of the root ceremony show no signer command of
+		// their own: the signer runs them as its own user, on a state
+		// directory that root creates, and the lines are in the guides that
+		// the sections point to.
+		rc := func(section string) string {
+			return window(t, string(readTestFile(t, filepath.Join("..", "..", "docs", "runbooks", "root-ceremony.md"))),
+				&signingSection{id: "rc", file: "root-ceremony.md", section: section})
+		}
+		two := rc("2. Prepare the CA public keys and the genesis policy (signer host)")
+		holds(t, `root-ceremony.md "2. Prepare the CA public keys and the genesis policy (signer host)"`, two, []string{
+			"writes their public keys, algorithms and custody to `ca-pubkeys.json` in the state directory",
+			"It refuses a state directory that the calling user does not own, so it runs as the signer's user, on a directory that root creates",
+			"section 4 of [signer-install.md](signer-install.md) for the TPM backend",
+			"step 4 of [piv.md](../backends/piv.md) for a YubiKey",
+			"step 5 of [pkcs11.md](../backends/pkcs11.md) for a PKCS#11 token",
+			"with the `cat` line of section 4 of signer-install.md, in a root shell",
+			"With another backend (a software key, see [custody.md](../security/custody.md), or plain keys in the signer's agent, for test and development only)",
+			"use the lines of section 4 of signer-install.md with that backend's own `--backend`, `--backend-opt` and `--key` arguments in place of `--backend tpm`",
+			"and without the group options `-g keyroster-signer -G tss`",
+		})
+		if strings.Contains(two, "arrive with plan") {
+			t.Error("root-ceremony.md section 2 still says that the signer's commands `arrive with plan` 01-07, although they exist")
+		}
+		for _, b := range fencedBlocks(two) {
+			for _, l := range b {
+				if strings.Contains(l, "keyroster-signer") {
+					t.Errorf("root-ceremony.md section 2 shows a signer command in a block: %s", strings.TrimSpace(l))
+				}
+			}
+		}
+		six := rc("6. Install the bundle on the signer host")
+		holds(t, `root-ceremony.md "6. Install the bundle on the signer host"`, six, []string{
+			"`install-bundle` refuses a state directory that the calling user does not own",
+			"on copies of the four files that this user made",
+			"use the block of section 6 of [signer-install.md](signer-install.md), in a root shell",
+			"which are for the TPM backend only: leave them out with another backend",
+			"from the paper",
+		})
+		if blocks := fencedBlocks(six); len(blocks) != 0 {
+			t.Errorf("root-ceremony.md section 6 holds %d fenced blocks, want none: its install-bundle line is the block of signer-install.md's section 6", len(blocks))
+		}
+		// The targets that the two sections point to.
+		hasLine := func(text, want string) bool {
+			for _, l := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+				if l == want {
+					return true
+				}
+			}
+			return false
+		}
+		if piv := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "piv.md"))); !hasLine(piv, "### 4. Initialise the CA") {
+			t.Error("root-ceremony.md section 2 points to step 4 of piv.md, which has no heading `### 4. Initialise the CA`")
+		}
+		if pk := string(readTestFile(t, filepath.Join("..", "..", "docs", "backends", "pkcs11.md"))); !hasLine(pk, "### 5. Initialise the CA") {
+			t.Error("root-ceremony.md section 2 points to step 5 of pkcs11.md, which has no heading `### 5. Initialise the CA`")
+		}
+		// The sentence on the other backends rests on three facts of two
+		// other documents.
+		custody := normalizeSpace(string(readTestFile(t, filepath.Join("..", "..", "docs", "security", "custody.md"))))
+		if !strings.Contains(custody, "--backend software --backend-opt passphrase-file=FILE") {
+			t.Error("root-ceremony.md section 2 sends a software key to custody.md, which no longer shows `--backend software --backend-opt passphrase-file=FILE`")
+		}
 		si := signerInstall(t)
 		sec4 := window(t, si, &signingSection{id: "si_4", file: "signer-install.md",
 			section: "4. Create the state directory and the CA keys in the TPM"})
-		cats := 0
-		for _, l := range strings.Split(sec4, "\n") {
-			if strings.Contains(l, "cat /var/lib/keyroster-signer/ca-pubkeys.json >") {
-				cats++
+		if !strings.Contains(sec4, "--backend tpm") {
+			t.Error("root-ceremony.md section 2 tells the reader to use another backend's arguments in place of `--backend tpm`, which section 4 of signer-install.md no longer holds")
+		}
+		warns := 0
+		for _, l := range strings.Split(si, "\n") {
+			if !strings.Contains(l, "WARN software_key_in_agent") {
+				continue
+			}
+			warns++
+			if !strings.Contains(l, "Test and development only") {
+				t.Errorf("root-ceremony.md section 2 calls plain keys in the signer's agent `for test and development only`, which signer-install.md's doctor table no longer says: %s", strings.TrimSpace(l))
 			}
 		}
-		if cats != 1 {
-			t.Errorf("piv.md step 4 points to the `cat` line of signer-install.md's section 4, which now holds %d such lines, want 1", cats)
+		if warns != 1 {
+			t.Errorf("root-ceremony.md section 2 relies on one line of signer-install.md for `WARN software_key_in_agent`, which now has %d such lines", warns)
 		}
-		sec6 := window(t, si, &signingSection{id: "si_6", file: "signer-install.md", section: "6. Install the bundle"})
-		if blocks6 := fencedBlocks(sec6); len(blocks6) != 1 {
-			t.Errorf("piv.md step 4 points to the block of signer-install.md's section 6, which now holds %d fenced blocks, want 1", len(blocks6))
-		} else {
-			block6 := strings.Join(blocks6[0], "\n")
-			for _, want := range []string{"-g keyroster-signer -G tss", "keyroster-signer install-bundle"} {
-				if !strings.Contains(block6, want) {
-					t.Errorf("piv.md step 4 points to the block of signer-install.md's section 6, which no longer holds %q", want)
-				}
+		signerInstallPointers(t, "root-ceremony.md")
+	})
+	t.Run("signer_commands_name_the_user", func(t *testing.T) {
+		// ca-init, install-bundle and ca-rotate open the state directory
+		// through openState, which refuses a directory that the calling user
+		// does not own. A guide that shows one of them as a bare command, or
+		// under sudo, shows a command that fails. The function first, on
+		// literals, so that a wrong function cannot pass the guides.
+		fence := func(lines ...string) string { return "```\n" + strings.Join(lines, "\n") + "\n```\n" }
+		for _, c := range []struct {
+			name string
+			text string
+			want int
+		}{
+			{"ca-rotate with its arguments", fence("keyroster-signer ca-rotate prepare --state-dir /var/lib/keyroster-signer --role user"), 1},
+			{"install-bundle under sudo", fence("sudo keyroster-signer install-bundle --state-dir X"), 1},
+			{"ca-init on a continued line after runuser", fence(`runuser -u keyroster-signer -- \`, "  keyroster-signer ca-init --state-dir X --backend tpm"), 0},
+			{"ca-init on the line after a backslash and a blank", fence("runuser -u keyroster-signer -- \\ ", "  keyroster-signer ca-init --state-dir X --backend tpm"), 1},
+		} {
+			if got := bareSignerCommands(c.text); len(got) != c.want {
+				t.Errorf("bareSignerCommands on %s returns %q, want %d result(s)", c.name, got, c.want)
 			}
+		}
+		root := filepath.Join("..", "..", "docs")
+		files := 0
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || filepath.Ext(path) != ".md" {
+				return nil
+			}
+			files++
+			rel, _ := filepath.Rel(root, path)
+			for _, c := range bareSignerCommands(string(readTestFile(t, path))) {
+				t.Errorf("docs/%s shows `%s`, which runs as the calling user, who does not own the state directory: run it as `runuser -u keyroster-signer`, on a state directory that root creates", filepath.ToSlash(rel), c)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walking docs: %v", err)
+		}
+		if files < 10 {
+			t.Errorf("the walk found %d Markdown files below docs, want at least 10", files)
 		}
 	})
 	t.Run("piv_generation_slots_rule", func(t *testing.T) {
