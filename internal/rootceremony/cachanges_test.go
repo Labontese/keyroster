@@ -215,6 +215,61 @@ func TestCAChanges(t *testing.T) {
 			t.Fatalf("CAChanges at the cap = %q, want it to start with %q", got, want)
 		}
 	})
+
+	// The emergency (03-13): the retired line of an active or draining
+	// entry carries what the root holders must know before they sign.
+	userGen1 := func(t *testing.T, prev *trust.Bundle) string {
+		t.Helper()
+		if prev.CAs[0].Role != trust.RoleUser || prev.CAs[0].Generation != 1 {
+			t.Fatalf("the vector's first CA entry is %+v, not the user CA generation 1", prev.CAs[0])
+		}
+		fp, _ := describe(prev.CAs[0].Key)
+		return fp
+	}
+	t.Run("emergency_fresh", func(t *testing.T) {
+		fresh, fp2 := seededCA(t, trust.RoleUser, 40, "active", 2)
+		prev, next := caPairs(t, func(_, next *trust.Bundle) {
+			next.CAs[0].State = "retired"
+			next.CAs = slices.Insert(next.CAs, 1, fresh)
+		})
+		want := "CA user gen 1 " + userGen1(t, prev) + ": active -> retired; EMERGENCY: retired without a drain\n" +
+			"CA user gen 2 " + fp2 + ": none -> active\n"
+		if got := CAChanges(prev, next, nil, nil); got != want {
+			t.Fatalf("CAChanges = %q, want %q", got, want)
+		}
+	})
+	t.Run("emergency_next", func(t *testing.T) {
+		n2, fp2 := seededCA(t, trust.RoleUser, 40, "next", 2)
+		prev, next := caPairs(t, func(prev, next *trust.Bundle) {
+			prev.CAs = slices.Insert(prev.CAs, 1, n2)
+			next.CAs = slices.Clone(prev.CAs)
+			next.CAs[0].State, next.CAs[1].State = "retired", "active"
+		})
+		want := "CA user gen 1 " + userGen1(t, prev) + ": active -> retired; EMERGENCY: retired without a drain\n" +
+			"CA user gen 2 " + fp2 + ": next -> active\n"
+		if got := CAChanges(prev, next, nil, nil); got != want {
+			t.Fatalf("CAChanges = %q, want %q", got, want)
+		}
+	})
+	t.Run("emergency_retires_draining", func(t *testing.T) {
+		const until = "2026-10-08T01:05:00Z"
+		a2, fp2 := seededCA(t, trust.RoleUser, 40, "active", 2)
+		fresh, fp3 := seededCA(t, trust.RoleUser, 41, "active", 3)
+		prev, next := caPairs(t, func(prev, next *trust.Bundle) {
+			prev.CAs[0].State, prev.CAs[0].TrustedUntil = "draining", until
+			prev.CAs = slices.Insert(prev.CAs, 1, a2)
+			next.CAs = slices.Clone(prev.CAs)
+			next.CAs[0].State, next.CAs[0].TrustedUntil = "retired", ""
+			next.CAs[1].State = "retired"
+			next.CAs = slices.Insert(next.CAs, 2, fresh)
+		})
+		want := "CA user gen 1 " + userGen1(t, prev) + ": draining -> retired; EMERGENCY: retired before its trusted until " + until + "\n" +
+			"CA user gen 2 " + fp2 + ": active -> retired; EMERGENCY: retired without a drain\n" +
+			"CA user gen 3 " + fp3 + ": none -> active\n"
+		if got := CAChanges(prev, next, nil, nil); got != want {
+			t.Fatalf("CAChanges = %q, want %q", got, want)
+		}
+	})
 }
 
 // TestRootSetLine (03-12b): the root-set line compares root keys only, in

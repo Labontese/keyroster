@@ -356,6 +356,14 @@ func checkRoleTransition(role string, prev, next *Bundle, prevPol, nextPol *Poli
 	return nil
 }
 
+// checkRoleEmergency is the emergency branch of checkRoleTransition for
+// role (03-13). The tests pin it before it is written.
+func checkRoleEmergency(role string, prev *Bundle, after []CAEntry, prevKeys, added map[string]bool, refuse func(uint32, string) error) error {
+	return nil
+}
+
+var _ = checkRoleEmergency
+
 // switchFloorReason is the reason a switch of role issued at issuedAt
 // whose draining entry ends at trustedUntil is refused, or "" (03-12e).
 func switchFloorReason(role, issuedAt, trustedUntil string, prevPol, nextPol *Policy) string {

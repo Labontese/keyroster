@@ -312,6 +312,122 @@ func TestBuildSuccessorCAChanges(t *testing.T) {
 	})
 }
 
+// buildEmergency builds r's successor under the previous roots and policy
+// with the emergency replacements em, adding next as next entries
+// (03-13).
+func (r *rotation) buildEmergency(em []CAEmergency, next []CAEntry) (*Bundle, error) {
+	return BuildSuccessor(r.prev, r.prevBytes, r.policy, SuccessorOptions{
+		Roots: r.prev.Root.Keys, Threshold: 1, Policy: r.policy, IssuedAt: rotationIssued, CANext: next, CAEmergency: em,
+	})
+}
+
+// TestBuildSuccessorCAEmergency (03-13): BuildSuccessor's CAEmergency
+// retires a role's active entry and every other entry of the role (a
+// draining one without its trusted_until) and makes the next entry, or the
+// fresh entry inserted in generation order, active; it refuses a role named
+// twice, a role changed by another CA change, a promotion without a next
+// entry, a fresh entry of another role and a fresh entry of a generation the
+// role already has, each with its text and no bundle.
+func TestBuildSuccessorCAEmergency(t *testing.T) {
+	u1, n2 := goldenCA(t, RoleUser), caAt(t, RoleUser, seedCANext, "next", 2)
+	// userCAs returns b's user entries, or fails when b is nil.
+	userCAs := func(t *testing.T, b *Bundle, err error) []CAEntry {
+		t.Helper()
+		if err != nil || b == nil {
+			t.Fatalf("BuildSuccessor = %+v, %v; want a successor", b, err)
+		}
+		var out []CAEntry
+		for _, ca := range b.CAs {
+			if ca.Role == RoleUser {
+				out = append(out, ca)
+			}
+		}
+		return out
+	}
+	// refused requires a nil bundle and an error holding want.
+	refused := func(t *testing.T, b *Bundle, err error, want string) {
+		t.Helper()
+		if b != nil || err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("BuildSuccessor = %+v, %v; want no bundle and an error holding %q", b, err, want)
+		}
+	}
+	t.Run("fresh_ok", func(t *testing.T) {
+		r := caRotation(t, u1)
+		fresh := caAt(t, RoleUser, seedCAEmergency, "next", 2) // as a prepare file gives it
+		b, err := r.buildEmergency([]CAEmergency{{Role: RoleUser, Fresh: &fresh}}, nil)
+		got := userCAs(t, b, err)
+		want := []CAEntry{caAt(t, RoleUser, seedUserCA, "retired", 1), caAt(t, RoleUser, seedCAEmergency, "active", 2)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("user CAs %+v, want %+v", got, want)
+		}
+		if len(b.CAs) != 4 || b.CAs[2].Role != RoleHost {
+			t.Fatalf("successor CAs %+v, want the fresh user entry right after generation 1", b.CAs)
+		}
+		if fresh.State != "next" {
+			t.Fatal("the builder edited the caller's fresh entry")
+		}
+	})
+	t.Run("next_ok", func(t *testing.T) {
+		r := caRotation(t, u1, n2)
+		b, err := r.buildEmergency([]CAEmergency{{Role: RoleUser}}, nil)
+		got := userCAs(t, b, err)
+		want := []CAEntry{caAt(t, RoleUser, seedUserCA, "retired", 1), caAt(t, RoleUser, seedCANext, "active", 2)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("user CAs %+v, want %+v", got, want)
+		}
+		if r.prev.CAs[0].State != "active" || r.prev.CAs[1].State != "next" {
+			t.Fatal("the emergency edited the previous bundle's entries")
+		}
+	})
+	t.Run("retires_draining_and_next_ok", func(t *testing.T) {
+		// A version 2 previous bundle, so that it may hold a draining entry.
+		r := newRotation(t)
+		r.prev.Version, r.prev.Prev = 2, SHA256Hex([]byte("the bundle before"))
+		r.prev.CAs = append([]CAEntry{drainingAt(t, RoleUser, seedCARotate, 1, drainEnd), caAt(t, RoleUser, seedCANext, "active", 2),
+			caAt(t, RoleUser, seedCANext2, "next", 3)}, r.prev.CAs[1:]...)
+		if err := r.prev.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		r.prevBytes = mustCanonical(t, r.prev)
+		fresh := caAt(t, RoleUser, seedCAEmergency, "next", 4)
+		b, err := r.buildEmergency([]CAEmergency{{Role: RoleUser, Fresh: &fresh}}, nil)
+		got := userCAs(t, b, err)
+		want := []CAEntry{caAt(t, RoleUser, seedCARotate, "retired", 1), caAt(t, RoleUser, seedCANext, "retired", 2),
+			caAt(t, RoleUser, seedCANext2, "retired", 3), caAt(t, RoleUser, seedCAEmergency, "active", 4)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("user CAs %+v, want %+v (the draining entry retired without its trusted_until)", got, want)
+		}
+	})
+	t.Run("promote_without_next_refused", func(t *testing.T) {
+		r := caRotation(t, u1)
+		b, err := r.buildEmergency([]CAEmergency{{Role: RoleUser}}, nil)
+		refused(t, b, err, "CA emergency user: the role has no next entry to promote")
+	})
+	t.Run("named_twice_refused", func(t *testing.T) {
+		r := caRotation(t, u1, n2)
+		b, err := r.buildEmergency([]CAEmergency{{Role: RoleUser}, {Role: RoleUser}}, nil)
+		refused(t, b, err, "CA emergency user: the role is named twice")
+	})
+	t.Run("also_in_ca_next_refused", func(t *testing.T) {
+		r := caRotation(t, u1)
+		fresh := caAt(t, RoleUser, seedCAEmergency, "next", 3)
+		b, err := r.buildEmergency([]CAEmergency{{Role: RoleUser, Fresh: &fresh}}, []CAEntry{caAt(t, RoleUser, seedCANext, "next", 2)})
+		refused(t, b, err, "CA emergency user: the role is also changed by another CA change in this successor")
+	})
+	t.Run("fresh_role_mismatch_refused", func(t *testing.T) {
+		r := caRotation(t, u1)
+		fresh := caAt(t, RoleHost, seedCAEmergency, "next", 2)
+		b, err := r.buildEmergency([]CAEmergency{{Role: RoleUser, Fresh: &fresh}}, nil)
+		refused(t, b, err, "CA emergency user: the new key is for role host")
+	})
+	t.Run("fresh_generation_taken_refused", func(t *testing.T) {
+		r := caRotation(t, u1, n2)
+		fresh := caAt(t, RoleUser, seedCAEmergency, "next", 2)
+		b, err := r.buildEmergency([]CAEmergency{{Role: RoleUser, Fresh: &fresh}}, nil)
+		refused(t, b, err, "CA emergency user: generation 2 is already the role's; to promote the next key use --ca-emergency user")
+	})
+}
+
 // buildSwitch builds r's successor under the previous roots and policy
 // that switches roles with allowance, adding next as next entries
 // (03-12e).

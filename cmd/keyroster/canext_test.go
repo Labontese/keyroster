@@ -144,19 +144,19 @@ func TestParseCAChangesSwitch(t *testing.T) {
 	const once = "at most one CA change per role: user is named more than once"
 	refused := func(t *testing.T, want string, next, fingerprint, retire, switchRoles []string) {
 		t.Helper()
-		c, err := parseCAChanges(next, fingerprint, retire, switchRoles)
+		c, err := parseCAChanges(next, fingerprint, retire, switchRoles, nil, nil)
 		var u usageError
 		if err == nil || !errors.As(err, &u) || err.Error() != want {
 			t.Fatalf("parseCAChanges(%q, %q, %q, %q) = %+v, %v; want the usage refusal %q", next, fingerprint, retire, switchRoles, c, err, want)
 		}
 	}
 	t.Run("switch_role_ok", func(t *testing.T) {
-		c, err := parseCAChanges(nil, nil, nil, []string{"user", "host"})
+		c, err := parseCAChanges(nil, nil, nil, []string{"user", "host"}, nil, nil)
 		if err != nil || !slices.Equal(c.switchRoles, []string{"user", "host"}) {
 			t.Fatalf("--ca-switch user --ca-switch host: %+v, %v; want the switch roles user and host", c, err)
 		}
 		// A switch of one role beside a next entry of another.
-		c, err = parseCAChanges([]string{"host=host-g2.json"}, []string{"host=SHA256:x"}, nil, []string{"user"})
+		c, err = parseCAChanges([]string{"host=host-g2.json"}, []string{"host=SHA256:x"}, nil, []string{"user"}, nil, nil)
 		if err != nil || !slices.Equal(c.switchRoles, []string{"user"}) || c.next["host"] != "host-g2.json" {
 			t.Fatalf("--ca-switch user beside --ca-next host: %+v, %v", c, err)
 		}

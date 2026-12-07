@@ -19,6 +19,8 @@ const (
 	seedCANext2  = 61
 	seedCAOther  = 63
 	seedCARotate = 64
+	// seedCAEmergency is the fresh key of the emergency cases (03-13).
+	seedCAEmergency = 65
 )
 
 // caAt is a CA entry for role in the golden CA shape (P-256, vtpm) with
@@ -83,13 +85,18 @@ func TestCATransitions(t *testing.T) {
 		reasonTwice    = "the key is added twice in this successor"
 		reasonCount    = "more than one change for this role"
 		reasonFloorNA  = "the switch floor cannot be computed"
+		// The emergency's reasons (03-13).
+		reasonEmergencyOneActive = "an emergency needs exactly one active entry for the role"
+		reasonEmergencyActive    = "in an emergency the new active entry is the role's next entry or a new generation"
+		reasonEmergencyRetired   = "in an emergency every other entry of the role becomes retired"
+		reasonEmergencyAdds      = "an emergency adds no entry but its new active one"
 	)
 	// The draining cases (03-12c) start from a hand-built previous bundle
 	// whose user role holds g1 draining (until drainEnd) and g2 active.
 	// 03-12b's rule already compares whole entries, so they pin the owner
 	// decisions the format makes expressible: the end is immutable, there
-	// is no draining-to-retired move, no draining entry can be created and
-	// no entry is removed.
+	// is no draining-to-retired move outside an emergency (03-13), no
+	// draining entry can be created and no entry is removed.
 	d1 := drainingAt(t, RoleUser, seedCARotate, 1, drainEnd)
 	a2 := caAt(t, RoleUser, seedCANext, "active", 2)
 	d1Other := drainingAt(t, RoleUser, seedCARotate, 1, "2026-10-27T00:00:00Z")
@@ -134,6 +141,19 @@ func TestCATransitions(t *testing.T) {
 	a3 := caAt(t, RoleUser, seedCANext2, "active", 3)
 	d2 := drainingAt(t, RoleUser, seedCANext, 2, floorEnd)
 	d1Switch := drainingAt(t, RoleUser, seedUserCA, 1, floorEnd)
+	// The emergency cases (03-13): prev's active entry reappears retired
+	// (r1 for u1), and one entry becomes active, the next one or a fresh
+	// one (seedCAEmergency) at a new generation (f2, f3).
+	r1 := caAt(t, RoleUser, seedUserCA, "retired", 1)
+	f2 := caAt(t, RoleUser, seedCAEmergency, "active", 2)
+	f3 := caAt(t, RoleUser, seedCAEmergency, "active", 3)
+	machineEmergency := func(seed byte) func(prev, next *Bundle) {
+		return func(_, next *Bundle) {
+			i := slices.IndexFunc(next.CAs, func(c CAEntry) bool { return c.Role == RoleMachine })
+			next.CAs[i].State = "retired"
+			next.CAs = append(next.CAs, caAt(t, RoleMachine, seed, "active", 2))
+		}
+	}
 	for _, c := range []struct {
 		name       string
 		prev, next []CAEntry
@@ -186,7 +206,7 @@ func TestCATransitions(t *testing.T) {
 		{name: "abort_active_refused",
 			prev: []CAEntry{u1, caAt(t, RoleUser, seedCANext, "next", 2)},
 			next: []CAEntry{caAt(t, RoleUser, seedUserCA, "retired", 1), caAt(t, RoleUser, seedCANext, "next", 2)},
-			role: RoleUser, gen: 1, reason: reasonChanges},
+			role: RoleUser, gen: 1, reason: reasonEmergencyOneActive},
 		{name: "abort_changes_key_refused",
 			prev: []CAEntry{u1, caAt(t, RoleUser, seedCANext, "next", 2)},
 			next: []CAEntry{u1, caAt(t, RoleUser, seedCANext2, "retired", 2)},
@@ -319,6 +339,84 @@ func TestCATransitions(t *testing.T) {
 			edit: func(_, next *Bundle) {
 				next.CAs = slices.Insert(next.CAs, 3, caAt(t, RoleHost, seedCAOther, "next", 2))
 			}},
+		{name: "emergency_fresh_ok",
+			prev: []CAEntry{u1},
+			next: []CAEntry{r1, f2}},
+		{name: "emergency_next_ok",
+			prev: []CAEntry{u1, n2},
+			next: []CAEntry{r1, a2}},
+		{name: "emergency_retires_unpromoted_next_ok",
+			prev: []CAEntry{u1, n2},
+			next: []CAEntry{r1, caAt(t, RoleUser, seedCANext, "retired", 2), f3}},
+		{name: "emergency_retires_draining_ok",
+			// The draining entry becomes retired without its trusted_until.
+			prev: []CAEntry{d1, a2},
+			next: []CAEntry{caAt(t, RoleUser, seedCARotate, "retired", 1), caAt(t, RoleUser, seedCANext, "retired", 2), f3}},
+		{name: "emergency_beside_other_role_next_ok",
+			prev: []CAEntry{u1},
+			next: []CAEntry{r1, f2},
+			edit: func(_, next *Bundle) {
+				next.CAs = slices.Insert(next.CAs, 3, caAt(t, RoleHost, seedCAOther, "next", 2))
+			}},
+		{name: "emergency_two_roles_ok",
+			prev: []CAEntry{u1},
+			next: []CAEntry{r1, f2},
+			edit: machineEmergency(seedCAOther)},
+		{name: "emergency_two_active_refused",
+			prev: []CAEntry{u1, n2},
+			next: []CAEntry{r1, a2, f3},
+			role: RoleUser, gen: 1, reason: reasonEmergencyOneActive},
+		{name: "emergency_promotes_retired_refused",
+			prev: []CAEntry{u1, caAt(t, RoleUser, seedCANext, "retired", 2)},
+			next: []CAEntry{r1, a2},
+			role: RoleUser, gen: 2, reason: reasonEmergencyActive},
+		{name: "emergency_promotes_draining_refused",
+			prev: []CAEntry{d1, a2},
+			next: []CAEntry{caAt(t, RoleUser, seedCARotate, "active", 1), caAt(t, RoleUser, seedCANext, "retired", 2)},
+			role: RoleUser, gen: 1, reason: reasonEmergencyActive},
+		{name: "emergency_next_changes_key_refused",
+			prev: []CAEntry{u1, n2},
+			next: []CAEntry{r1, caAt(t, RoleUser, seedCAOther, "active", 2)},
+			role: RoleUser, gen: 2, reason: reasonEmergencyActive},
+		{name: "emergency_keeps_next_refused",
+			prev: []CAEntry{u1, n2},
+			next: []CAEntry{r1, n2, f3},
+			role: RoleUser, gen: 2, reason: reasonEmergencyRetired},
+		{name: "emergency_draining_keeps_until_refused",
+			prev: []CAEntry{d1, a2},
+			next: []CAEntry{d1, caAt(t, RoleUser, seedCANext, "retired", 2), f3},
+			role: RoleUser, gen: 1, reason: reasonEmergencyRetired},
+		{name: "emergency_removes_entry_refused",
+			prev: []CAEntry{d1, a2},
+			next: []CAEntry{caAt(t, RoleUser, seedCANext, "retired", 2), f3},
+			role: RoleUser, gen: 1, reason: reasonRemoved},
+		{name: "emergency_adds_next_refused",
+			prev: []CAEntry{u1},
+			next: []CAEntry{r1, f2, caAt(t, RoleUser, seedCANext2, "next", 3)},
+			role: RoleUser, gen: 3, reason: reasonEmergencyAdds},
+		{name: "emergency_fresh_not_above_refused",
+			prev: []CAEntry{u1, caAt(t, RoleUser, seedCANext2, "retired", 3)},
+			next: []CAEntry{r1, f2, caAt(t, RoleUser, seedCANext2, "retired", 3)},
+			role: RoleUser, gen: 2, reason: reasonNotAbove},
+		{name: "emergency_fresh_prev_key_refused",
+			prev: []CAEntry{u1, caAt(t, RoleUser, seedCANext, "retired", 2)},
+			next: []CAEntry{r1, caAt(t, RoleUser, seedCANext, "retired", 2), caAt(t, RoleUser, seedCANext, "active", 3)},
+			role: RoleUser, gen: 3, reason: reasonPrevKey},
+		{name: "emergency_fresh_key_twice_refused",
+			prev: []CAEntry{u1},
+			next: []CAEntry{r1, f2},
+			edit: machineEmergency(seedCAEmergency),
+			role: RoleMachine, gen: 2, reason: reasonTwice},
+		{name: "emergency_trigger_changed_key_refused",
+			// An active entry that reappears retired with another field
+			// changed is no emergency: today's refusal stands.
+			prev: []CAEntry{u1},
+			next: []CAEntry{caAt(t, RoleUser, seedCAOther, "retired", 1), f2},
+			role: RoleUser, gen: 1, reason: reasonChanges},
+		{name: "emergency_trigger_changed_custody_refused",
+			prev: []CAEntry{u1},
+			next: []CAEntry{func() CAEntry { e := r1; e.Custody = "software"; return e }(), f2},
+			role: RoleUser, gen: 1, reason: reasonChanges},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			prev, next := caPair(t, c.prev, c.next, c.edit)

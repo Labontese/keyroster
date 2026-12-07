@@ -600,6 +600,48 @@ func TestCeremonyGolden(t *testing.T) {
 		})
 	})
 
+	t.Run("successor_ca_emergency_fresh", func(t *testing.T) {
+		// The emergency replacement by a prepared key (03-13): the user CA's
+		// active key is retired without a drain and the prepare file's key
+		// becomes active.
+		f := newGoldenFixture(t)
+		file, fp := f.caNextFile(t, 40)
+		setCeremonyNow(t, "2026-10-07T00:00:00Z")
+		ca := []string{"--ca-emergency", "user=" + file, "--ca-emergency-fingerprint", "user=" + fp}
+		pol, out := filepath.Join(f.prev, "policy.json"), filepath.Join(f.dir, "out")
+		rs := f.display(t, pol, out, f.fpA, ca...)
+		f.signWith(t, pol, out, f.fpA, ca...)
+		f.signWith(t, pol, out, f.fpB, ca...)
+		tv := f.verifyPrev(t, out)
+		t.Run("root_sign", func(t *testing.T) {
+			checkCeremony(t, kindSuccessorRootSign, "successor_ca_emergency_fresh.root_sign", rs, true)
+		})
+		t.Run("trust_verify", func(t *testing.T) {
+			checkCeremony(t, kindSuccessorTrustVerify, "successor_ca_emergency_fresh.trust_verify", tv, true)
+		})
+	})
+
+	t.Run("successor_ca_emergency_next", func(t *testing.T) {
+		// The emergency replacement by the next key (03-13): the user CA's
+		// active key is retired without a drain and its next key becomes
+		// active.
+		f := newGoldenFixture(t)
+		f.nextInForce(t, 40)
+		setCeremonyNow(t, "2026-10-07T00:00:00Z")
+		ca := []string{"--ca-emergency", "user"}
+		pol, out := filepath.Join(f.prev, "policy.json"), filepath.Join(f.dir, "out")
+		rs := f.display(t, pol, out, f.fpA, ca...)
+		f.signWith(t, pol, out, f.fpA, ca...)
+		f.signWith(t, pol, out, f.fpB, ca...)
+		tv := f.verifyPrev(t, out)
+		t.Run("root_sign", func(t *testing.T) {
+			checkCeremony(t, kindSuccessorRootSign, "successor_ca_emergency_next.root_sign", rs, true)
+		})
+		t.Run("trust_verify", func(t *testing.T) {
+			checkCeremony(t, kindSuccessorTrustVerify, "successor_ca_emergency_next.trust_verify", tv, true)
+		})
+	})
+
 	t.Run("genesis_pop", func(t *testing.T) {
 		f := newGoldenFixture(t)
 		setCeremonyNow(t, "2026-10-05T00:00:00Z")

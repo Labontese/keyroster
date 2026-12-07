@@ -163,9 +163,11 @@ type caChanges struct {
 // order: each value's form and role, at most one change per role across
 // --ca-next, --ca-retire and --ca-switch (a repeated flag included, 03-12e2
 // for the switch), and a fingerprint for every --ca-next role and for no
-// other. switchRoles are the --ca-switch values, each a role. A refusal is
-// the text root sign prints after "root sign: ".
-func parseCAChanges(next, fingerprint, retire, switchRoles []string) (*caChanges, error) {
+// other. switchRoles are the --ca-switch values, each a role. emergency
+// and emergencyFP are the --ca-emergency and --ca-emergency-fingerprint
+// values (03-13). A refusal is the text root sign prints after "root
+// sign: ".
+func parseCAChanges(next, fingerprint, retire, switchRoles, emergency, emergencyFP []string) (*caChanges, error) {
 	c := &caChanges{next: map[string]string{}, fingerprint: map[string]string{}}
 	named := map[string]int{}
 	var order []string

@@ -33,6 +33,18 @@ type SuccessorOptions struct {
 	// adds to the floor of its trusted_until (03-12e).
 	CASwitch       []string
 	DrainAllowance time.Duration
+	// CAEmergency are the emergency replacements of compromised CA keys,
+	// one per role (03-13).
+	CAEmergency []CAEmergency
+}
+
+// CAEmergency is the emergency replacement of role's active CA key in one
+// root ceremony (03-13). Fresh nil promotes the role's next entry;
+// otherwise Fresh, a next entry as a prepare file gives it, becomes the
+// active entry.
+type CAEmergency struct {
+	Role  string
+	Fresh *CAEntry
 }
 
 // CARef names one CA entry of a bundle by role and generation (03-12b).

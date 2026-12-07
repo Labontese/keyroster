@@ -399,6 +399,9 @@ func runRootSign(_ context.Context, args []string, stdout, stderr io.Writer) err
 	fset.Var(&caRetire, "ca-retire", "with --prev, repeatable: ROLE:GEN aborts the role's next CA entry of generation GEN (it becomes retired)")
 	var caSwitch repeated
 	fset.Var(&caSwitch, "ca-switch", "with --prev, repeatable: ROLE switches the role's CA (ceremony 2): its next entry becomes active and its active entry draining until the floor plus --drain-allowance. A switch bundle the signer refuses is burned: it never leaves the signer host, every copy is destroyed, and the ceremony is repeated in a fresh --out-dir")
+	var caEmergency, caEmergencyFP repeated
+	fset.Var(&caEmergency, "ca-emergency", "replace a compromised CA key of ROLE in one ceremony: ROLE promotes its next key, ROLE=FILE makes the prepare file's key active (needs --ca-emergency-fingerprint)")
+	fset.Var(&caEmergencyFP, "ca-emergency-fingerprint", "the fingerprint of the --ca-emergency file's key, as read from the signer console")
 	drainAllowance := fset.Duration("drain-allowance", 24*time.Hour, "with --ca-switch: what the switch adds to the floor of the draining key's trusted_until, a whole number of seconds from 0 to 168h0m0s; the printed \"install by\" is the issued_at plus this, the time by which the signer must stop issuing with the old key (advice)")
 	if err := fset.Parse(args); err != nil {
 		return errUsage
@@ -440,7 +443,7 @@ func runRootSign(_ context.Context, args []string, stdout, stderr io.Writer) err
 		_, _ = fmt.Fprintf(stderr, "root sign: --drain-allowance %s is above the cap of %s\n", *drainAllowance, trust.MaxDrainAllowance)
 		return errUsage
 	}
-	changes, err := parseCAChanges(caNext, caNextFP, caRetire, caSwitch)
+	changes, err := parseCAChanges(caNext, caNextFP, caRetire, caSwitch, caEmergency, caEmergencyFP)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "root sign: "+err.Error())
 		return errUsage
