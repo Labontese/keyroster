@@ -1448,6 +1448,9 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 			if err != nil {
 				return nil, fmt.Errorf("audit: entry %d: %w", want, err)
 			}
+			if revs.revokedKey(body.PublicKey) {
+				return nil, fmt.Errorf("audit: entry %d (%s): the key of ca_generation %d of %s was revoked by key in an earlier revoke entry, which the signer refuses (rotation_key_revoked)", want, leaf.Kind, body.Generation, body.Role)
+			}
 			if err := trustState.addGeneration(body); err != nil {
 				return nil, fmt.Errorf("audit: entry %d (%s): %w", want, leaf.Kind, err)
 			}

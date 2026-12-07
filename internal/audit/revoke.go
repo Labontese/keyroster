@@ -360,9 +360,13 @@ func (rs *revocations) add(entries []tlog.RevokedEntry) {
 }
 
 // revokedKey reports whether an earlier revoke entry revoked key as an
-// explicit key (03-13). The tests pin it before it is written.
+// explicit key (03-13).
 func (rs *revocations) revokedKey(key []byte) bool {
-	_ = key
+	for _, e := range rs.entries {
+		if e.Kind == krl.EntryKey && bytes.Equal(e.Key, key) {
+			return true
+		}
+	}
 	return false
 }
 

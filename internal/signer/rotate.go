@@ -119,8 +119,9 @@ func checkRotationRole(role keystore.Role) error {
 
 // prepareGeneration is PrepareGeneration after the log writer lw exists
 // (its log checks have run): it reads every distinctness input, then
-// selects or creates the key, checks it, and writes the row and the
-// ca_generation entry in one logTx.
+// selects or creates the key, checks it, and refuses a key this signer's
+// KRL revokes by key (rotation_key_revoked, 03-13), and writes the row and
+// the ca_generation entry in one logTx.
 func prepareGeneration(ctx context.Context, lw *Signer, db *signerdb.DB, be keystore.Backend, role keystore.Role, selectFP string,
 	clock serial.Clock) (signerdb.CAGeneration, error) {
 	if err := checkRotationRole(role); err != nil {
@@ -230,10 +231,19 @@ func prepareGeneration(ctx context.Context, lw *Signer, db *signerdb.DB, be keys
 	now := clock()
 	g.CreatedAtMicros = now.UnixMicro()
 	err = lw.logTx(ctx, func(tx *sql.Tx) error {
+		revs, err := db.RevocationsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, r := range revs {
+			if r.Kind == signerdb.RevocationKey && bytes.Equal(r.Key, g.PublicKey) {
+				return fmt.Errorf("%w: the key of generation %d of %s is revoked by key in this signer's KRL; prepare another key", ErrKeyRevoked, next, role)
+			}
+		}
 		if err := db.InsertCAGenerationTx(tx, g); err != nil {
 			return err
 		}
-		_, err := lw.appendLocked(ctx, tx, tlog.Leaf{TimeMicros: micros(now), Kind: tlog.KindCAGeneration, Body: body})
+		_, err = lw.appendLocked(ctx, tx, tlog.Leaf{TimeMicros: micros(now), Kind: tlog.KindCAGeneration, Body: body})
 		return err
 	})
 	if err != nil {
