@@ -359,6 +359,13 @@ func (rs *revocations) add(entries []tlog.RevokedEntry) {
 	rs.revokedEntries += len(entries)
 }
 
+// revokedKey reports whether an earlier revoke entry revoked key as an
+// explicit key (03-13). The tests pin it before it is written.
+func (rs *revocations) revokedKey(key []byte) bool {
+	_ = key
+	return false
+}
+
 // sameEntries requires got, a revoke entry's entries, to be exactly want,
 // in order.
 func sameEntries(got, want []tlog.RevokedEntry) error {

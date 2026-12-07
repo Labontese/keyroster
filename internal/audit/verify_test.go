@@ -5527,8 +5527,10 @@ func userEmergency(k ssh.PublicKey) func(*trust.Bundle) {
 // revocation of a retired or draining CA key, and of a logged generation
 // the bundle names retired, and refuses one of an active or next CA key
 // and of a logged generation no bundle names retired or draining, as the
-// signer does (krl.UnrevocableKeys); and a retired CA key is still refused
-// as a machine or probe key (krl.InstallationKeys).
+// signer does (krl.UnrevocableKeys); a retired CA key is still refused as a
+// machine or probe key (krl.InstallationKeys); and a ca_generation whose key
+// an earlier revoke entry revoked by key is refused (rotation_key_revoked),
+// while one of another key verifies.
 func TestVerifyEmergency(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	verified := func(t *testing.T, f *fixture, version uint64) {
@@ -5661,5 +5663,22 @@ func TestVerifyEmergency(t *testing.T) {
 		pf.installSuccessor(userEmergency(newSigner(t, "ed25519").PublicKey()))
 		pf.addProbe(pf.key, false, func(p *probeIssue) { p.req.ProbeKey, p.probePoPKey = pf.ca.PublicKey().Marshal(), pf.ca }, nil, nil)
 		pf.wantFail(t, "probe_key_unusable")
+	})
+	t.Run("prepare_revoked_key_refused", func(t *testing.T) {
+		// K is no key of the installation and no logged generation, so the
+		// revocation verifies; the generation of K logged after it does not.
+		rf, _ := emergencyLog(t)
+		k := newSigner(t, "ed25519").PublicKey()
+		revokeKey(rf, k.Marshal())
+		publish(rf, 1)
+		rf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, k))
+		refusedWith(t, rf.fixture, "rotation_key_revoked")
+	})
+	t.Run("prepare_other_key_verifies", func(t *testing.T) {
+		rf, _ := emergencyLog(t)
+		revokeKey(rf, newSigner(t, "ed25519").PublicKey().Marshal())
+		publish(rf, 1)
+		rf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, newSigner(t, "ed25519").PublicKey()))
+		verified(t, rf.fixture, 1)
 	})
 }

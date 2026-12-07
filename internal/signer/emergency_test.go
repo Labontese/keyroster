@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -301,5 +303,67 @@ func TestEmergencyInstall(t *testing.T) {
 		r, _ := h.probeReq(h.ed, "web1", true)
 		r.ProbeKey = old.PublicKey().Marshal()
 		h.refusedProbe(t, h.probeSign(r, h.ed, old, wire.ProbePoPNamespace, wire.ProbePoPNamespace), "probe_key_unusable", wire.CodeRefused)
+	})
+}
+
+// TestEmergencyPrepare (03-13): prepare refuses a key that this signer's
+// KRL revokes by key (rotation_key_revoked) and writes no generation row
+// and no leaf, and another key still prepares.
+func TestEmergencyPrepare(t *testing.T) {
+	// revokedKit revokes a fresh key, no key of the installation, by key
+	// through the running signer and returns the kit and that key.
+	revokedKit := func(t *testing.T) (*swKit, ssh.Signer) {
+		t.Helper()
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		k := newSwKit(re)
+		s := newEd25519(t)
+		re.revokeAny(t, &wire.RevokeRequest{Target: wire.TargetKey, Key: s.PublicKey().Marshal()})
+		return k, s
+	}
+	// prepareHeld places s in the kit's generation backend and prepares it
+	// as the next user generation with its fingerprint, the signer stopped
+	// on db.
+	prepareHeld := func(k *swKit, db *signerdb.DB, s ssh.Signer) (signerdb.CAGeneration, error) {
+		fp := ssh.FingerprintSHA256(s.PublicKey())
+		k.gb.mu.Lock()
+		k.gb.keys[fp] = s
+		k.gb.mu.Unlock()
+		return PrepareGeneration(context.Background(), db, k.gb, keystore.RoleUser, fp, k.clk.Now)
+	}
+	rowCount := func(t *testing.T, db *signerdb.DB) int {
+		t.Helper()
+		gens, err := db.CAGenerations(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(gens)
+	}
+	t.Run("revoked_key_refused", func(t *testing.T) {
+		k, s := revokedKit(t)
+		k.stopped(t, func(db *signerdb.DB) {
+			leaves, rows := leafCount(t, db), rowCount(t, db)
+			_, err := prepareHeld(k, db, s)
+			if !errors.Is(err, ErrKeyRevoked) || !strings.Contains(err.Error(), "rotation_key_revoked") {
+				t.Fatalf("PrepareGeneration of a key revoked by key = %v, want rotation_key_revoked", err)
+			}
+			if n := leafCount(t, db); n != leaves {
+				t.Fatalf("%d leaves after the refusal, want %d", n, leaves)
+			}
+			if n := rowCount(t, db); n != rows {
+				t.Fatalf("%d generation rows after the refusal, want %d", n, rows)
+			}
+		})
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit after the refusal: %v", err)
+		}
+	})
+	t.Run("other_key_prepares", func(t *testing.T) {
+		k, _ := revokedKit(t)
+		k.stopped(t, func(db *signerdb.DB) {
+			g, err := prepareHeld(k, db, newEd25519(t))
+			if err != nil || g.Generation != 2 {
+				t.Fatalf("PrepareGeneration of another key = generation %d, %v; want generation 2", g.Generation, err)
+			}
+		})
 	})
 }

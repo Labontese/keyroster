@@ -34,6 +34,10 @@ var (
 	// recorded for the role's generation 1: a rotation never changes
 	// custody.
 	ErrRotationCustody = errors.New("rotation_custody_mismatch")
+	// ErrKeyRevoked refuses a new key that this signer's KRL already
+	// revokes by key (03-13): once active, every certificate it signs
+	// would be refused wherever the KRL is applied.
+	ErrKeyRevoked = errors.New("rotation_key_revoked")
 )
 
 // rotationBackends are the registered keystore backends, each of which can
