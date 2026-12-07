@@ -89,7 +89,7 @@ func TrustedCAs(b *Bundle, role string, t time.Time) []CAEntry {
 // sshd cannot parse hides every CA after it. A key that does not parse is
 // an error, never a shorter file, since a skipped key narrows. A draining
 // entry is carried unchanged by checkCATransitions, which refuses every
-// change to it.
+// change to it except an emergency's retire (03-13).
 func UserCAKeysFile(b *Bundle, t time.Time) ([]byte, error) {
 	return UserCAKeysFileExcept(b, t, nil)
 }
@@ -186,12 +186,20 @@ func RoleMaxTTL(p *Policy, role string) (uint64, bool) {
 //     dead on every host before the key it was signed by stops being
 //     trusted. An issued_at or a trusted_until before 1970 is refused (the
 //     floor cannot be computed), never converted to a wrapped value.
+//   - an emergency (03-13): the role's active entry becomes retired,
+//     exactly one entry becomes active (the role's next entry with every
+//     other field unchanged, or one new entry at a generation above every
+//     generation the role has in prev, with a key that equals no key of
+//     prev and no key added for another role), and every other entry of
+//     the role becomes retired, a draining one without its trusted_until;
+//     nothing else is added and nothing is removed. It is one change of the
+//     role and reads no time field.
 //
 // Anything else is ErrVersionChain naming the role and the generation. The
 // count of a role's changes is checked before any addition's own
 // conditions, so a role with two changes always reports the count. A
-// draining entry, once made, never changes: its trusted_until is
-// immutable and it never becomes retired or active again.
+// draining entry, once made, changes only in an emergency: its
+// trusted_until is immutable and it never becomes active again.
 // checkSuccessorChain runs it for the signer, every agent, audit, root
 // sign --prev and trust verify --prev; the client commands that only
 // verify a served bundle against the pins run no chain rule. prevPol and
@@ -242,6 +250,16 @@ func checkRoleTransition(role string, prev, next *Bundle, prevPol, nextPol *Poli
 	for _, ca := range next.CAs {
 		if ca.Role == role {
 			after = append(after, ca)
+		}
+	}
+	// The emergency (03-13) is tried first: prev's active entry reappears
+	// with only its state set to retired, which no other change allows. The
+	// branch decides the whole role.
+	if pa := roleEntry(prev.CAs, role, "active"); pa >= 0 {
+		retired := prev.CAs[pa]
+		retired.State = "retired"
+		if slices.Contains(after, retired) {
+			return checkRoleEmergency(role, prev, after, prevKeys, added, refuse)
 		}
 	}
 	// Each entry of prev is matched with next's entry of the same
@@ -357,12 +375,94 @@ func checkRoleTransition(role string, prev, next *Bundle, prevPol, nextPol *Poli
 }
 
 // checkRoleEmergency is the emergency branch of checkRoleTransition for
-// role (03-13). The tests pin it before it is written.
+// role (03-13), entered when prev's active entry of the role reappears in
+// after, next's entries of the role, with only its state set to retired.
+// In this order: after holds exactly one active entry; every generation of
+// the role in prev is still there; the active entry, when its generation is
+// in prev, is prev's next entry with only the state changed; every other
+// entry of prev reappears retired (a draining one without its
+// trusted_until); and nothing is new but the active entry, which then needs
+// a generation above the role's in prev and a key that is neither in
+// prevKeys nor in added. Its key goes into added.
 func checkRoleEmergency(role string, prev *Bundle, after []CAEntry, prevKeys, added map[string]bool, refuse func(uint32, string) error) error {
+	pa := roleEntry(prev.CAs, role, "active")
+	active, actives := -1, 0
+	for j, cur := range after {
+		if cur.State == "active" {
+			if active < 0 {
+				active = j
+			}
+			actives++
+		}
+	}
+	if actives != 1 {
+		return refuse(prev.CAs[pa].Generation, "an emergency needs exactly one active entry for the role")
+	}
+	var maxGen uint32
+	for _, old := range prev.CAs {
+		if old.Role != role {
+			continue
+		}
+		maxGen = max(maxGen, old.Generation)
+		if !slices.ContainsFunc(after, func(c CAEntry) bool { return c.Generation == old.Generation }) {
+			return refuse(old.Generation, "an entry is removed")
+		}
+	}
+	used := make([]bool, len(after))
+	promoted := -1
+	if active >= 0 { // always, past the check above
+		cur := after[active]
+		for i, old := range prev.CAs {
+			if old.Role != role || old.Generation != cur.Generation {
+				continue
+			}
+			want := old
+			want.State = "active"
+			if old.State != "next" || cur != want {
+				return refuse(cur.Generation, "in an emergency the new active entry is the role's next entry or a new generation")
+			}
+			promoted = i
+			used[active] = true
+			break
+		}
+	}
+	for i, old := range prev.CAs {
+		if old.Role != role || i == promoted {
+			continue
+		}
+		want := old
+		want.State, want.TrustedUntil = "retired", ""
+		j := slices.IndexFunc(after, func(c CAEntry) bool { return c.Generation == old.Generation })
+		if j < 0 || after[j] != want {
+			return refuse(old.Generation, "in an emergency every other entry of the role becomes retired")
+		}
+		used[j] = true
+	}
+	for j, e := range after {
+		if used[j] {
+			continue
+		}
+		if j != active {
+			return refuse(e.Generation, "an emergency adds no entry but its new active one")
+		}
+		if e.Generation <= maxGen {
+			return refuse(e.Generation, "the generation is not above every earlier generation of the role")
+		}
+		pub, err := ParseKey(e.Key)
+		if err != nil {
+			return fmt.Errorf("%w: CA %s generation %d: %w", ErrInvalid, role, e.Generation, err)
+		}
+		key := string(pub.Marshal())
+		if prevKeys[key] {
+			return refuse(e.Generation, "the key equals a key of the previous bundle")
+		}
+		if added[key] {
+			return refuse(e.Generation, "the key is added twice in this successor")
+		}
+		added[key] = true
+	}
 	return nil
 }
-
-var _ = checkRoleEmergency
 
 // switchFloorReason is the reason a switch of role issued at issuedAt
 // whose draining entry ends at trustedUntil is refused, or "" (03-12e).

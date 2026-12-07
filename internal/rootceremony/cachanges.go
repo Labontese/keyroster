@@ -89,6 +89,12 @@ func CAChanges(prev, next *trust.Bundle, prevPol, nextPol *trust.Policy) string 
 				w.WriteString("; install by " + installBy(next.IssuedAt, e, prevPol, nextPol))
 			}
 		}
+		switch {
+		case from == "active" && to == "retired":
+			w.WriteString("; EMERGENCY: retired without a drain")
+		case from == "draining" && to == "retired":
+			w.WriteString("; EMERGENCY: retired before its trusted until " + old.TrustedUntil)
+		}
 		w.WriteString("\n")
 	}
 	if w.Len() == 0 {

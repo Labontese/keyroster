@@ -416,12 +416,12 @@ func runRootSign(_ context.Context, args []string, stdout, stderr io.Writer) err
 		return errUsage
 	}
 	if successor && *caPath != "" {
-		_, _ = fmt.Fprintln(stderr, "root sign: --ca-pubkeys is for a genesis bundle; a successor changes CA entries only with --ca-next and --ca-retire")
+		_, _ = fmt.Fprintln(stderr, "root sign: --ca-pubkeys is for a genesis bundle; a successor changes CA entries only with --ca-next, --ca-retire, --ca-switch and --ca-emergency")
 		return errUsage
 	}
 	// The CA changes of a successor (03-12b): usage first, exit 2.
-	if !successor && len(caNext)+len(caNextFP)+len(caRetire) != 0 {
-		_, _ = fmt.Fprintln(stderr, "root sign: --ca-next, --ca-next-fingerprint and --ca-retire need --prev")
+	if !successor && len(caNext)+len(caNextFP)+len(caRetire)+len(caEmergency)+len(caEmergencyFP) != 0 {
+		_, _ = fmt.Fprintln(stderr, "root sign: --ca-next, --ca-next-fingerprint, --ca-retire, --ca-emergency and --ca-emergency-fingerprint need --prev")
 		return errUsage
 	}
 	allowanceGiven := false
@@ -526,6 +526,31 @@ func runRootSign(_ context.Context, args []string, stdout, stderr io.Writer) err
 			}
 			base.CANext = append(base.CANext, e)
 		}
+		// The emergency (03-13): the role's next key is promoted, or the
+		// prepare file's key, checked against its fingerprint before
+		// anything is written or signed, becomes active.
+		for _, role := range caChangeRoles {
+			file, ok := changes.emergency[role]
+			if !ok {
+				continue
+			}
+			em := trust.CAEmergency{Role: role}
+			if file != "" {
+				e, err := readCANextFile(file)
+				if err != nil {
+					return fmt.Errorf("--ca-emergency %s=%s: %w; nothing was written or signed", role, file, err)
+				}
+				pub, err := trust.ParseKey(e.Key)
+				if err != nil {
+					return fmt.Errorf("--ca-emergency %s=%s: %w; nothing was written or signed", role, file, err)
+				}
+				if got, want := ssh.FingerprintSHA256(pub), changes.emergencyFP[role]; got != want {
+					return fmt.Errorf("ca_emergency_fingerprint_mismatch: --ca-emergency-fingerprint %s=%s is not the key of %s (%s); nothing was written or signed", role, want, file, got)
+				}
+				em.Fresh = &e
+			}
+			base.CAEmergency = append(base.CAEmergency, em)
+		}
 		// The switch (03-12e2). A role with no next entry is the
 		// builder's refusal, before anything is written.
 		if len(changes.switchRoles) != 0 {
@@ -542,8 +567,8 @@ func runRootSign(_ context.Context, args []string, stdout, stderr io.Writer) err
 		// The CA flags are inputs of every successor, given or not: a
 		// co-signer who leaves them out builds another bundle (03-12b
 		// review). So are the switch's two: another allowance builds
-		// another bundle (03-12e2).
-		inputs = "--prev, --roots, --threshold, --policy, --ca-next, --ca-next-fingerprint, --ca-retire, --ca-switch and --drain-allowance"
+		// another bundle (03-12e2), and so are the emergency's two (03-13).
+		inputs = "--prev, --roots, --threshold, --policy, --ca-next, --ca-next-fingerprint, --ca-retire, --ca-switch, --drain-allowance, --ca-emergency and --ca-emergency-fingerprint"
 		rootSets = append(rootSets, prev.Root.Keys)
 		idRule = installationRule{fresh: *installID == "new", carry: prev.InstallationID}
 	} else {

@@ -151,12 +151,15 @@ func canonicalGeneration(s string) (uint32, bool) {
 
 // caChanges are root sign's CA flags, checked for their usage (03-12b):
 // next and fingerprint by role, the retire references, and the roles of
-// --ca-switch in the order given (03-12e2).
+// --ca-switch in the order given (03-12e2), and the emergency's file and
+// fingerprint by role (03-13).
 type caChanges struct {
 	next        map[string]string // role -> prepare file
 	fingerprint map[string]string // role -> SHA256:...
 	retire      []trust.CARef
 	switchRoles []string
+	emergency   map[string]string // role -> prepare file, "" to promote the next key
+	emergencyFP map[string]string // role -> SHA256:...
 }
 
 // parseCAChanges checks the CA flags' values, in the output contract's
@@ -165,10 +168,11 @@ type caChanges struct {
 // for the switch), and a fingerprint for every --ca-next role and for no
 // other. switchRoles are the --ca-switch values, each a role. emergency
 // and emergencyFP are the --ca-emergency and --ca-emergency-fingerprint
-// values (03-13). A refusal is the text root sign prints after "root
-// sign: ".
+// values (03-13): an emergency is its role's one change, and its file
+// form, and only that form, needs a fingerprint. A refusal is the text
+// root sign prints after "root sign: ".
 func parseCAChanges(next, fingerprint, retire, switchRoles, emergency, emergencyFP []string) (*caChanges, error) {
-	c := &caChanges{next: map[string]string{}, fingerprint: map[string]string{}}
+	c := &caChanges{next: map[string]string{}, fingerprint: map[string]string{}, emergency: map[string]string{}, emergencyFP: map[string]string{}}
 	named := map[string]int{}
 	var order []string
 	note := func(role string) {
@@ -209,13 +213,33 @@ func parseCAChanges(next, fingerprint, retire, switchRoles, emergency, emergency
 		note(role)
 		c.switchRoles = append(c.switchRoles, role)
 	}
+	for _, v := range emergency {
+		e, err := parseCAFlag("--ca-emergency", v, '=')
+		if err != nil {
+			return nil, err
+		}
+		if e.rest == "" && strings.Contains(v, "=") {
+			return nil, usagef("--ca-emergency %s: want ROLE or ROLE=FILE", v)
+		}
+		note(e.role)
+		c.emergency[e.role] = e.rest
+	}
+	emFPNamed := map[string]int{}
+	for _, v := range emergencyFP {
+		f, err := parseCAFlag("--ca-emergency-fingerprint", v, '=')
+		if err != nil {
+			return nil, err
+		}
+		emFPNamed[f.role]++
+		c.emergencyFP[f.role] = f.rest
+	}
 	for _, role := range order {
 		if named[role] > 1 {
 			return nil, usagef("at most one CA change per role: %s is named more than once", role)
 		}
 	}
 	for _, role := range caChangeRoles {
-		if fpNamed[role] > 1 {
+		if fpNamed[role] > 1 || emFPNamed[role] > 1 {
 			return nil, usagef("at most one CA change per role: %s is named more than once", role)
 		}
 	}
@@ -230,6 +254,20 @@ func parseCAChanges(next, fingerprint, retire, switchRoles, emergency, emergency
 		if _, ok := c.fingerprint[role]; ok {
 			if _, ok := c.next[role]; !ok {
 				return nil, usagef("--ca-next-fingerprint %s needs --ca-next %s=FILE", role, role)
+			}
+		}
+	}
+	for _, role := range caChangeRoles {
+		if c.emergency[role] != "" {
+			if _, ok := c.emergencyFP[role]; !ok {
+				return nil, usagef("--ca-emergency %s=FILE needs --ca-emergency-fingerprint %s=SHA256:...", role, role)
+			}
+		}
+	}
+	for _, role := range caChangeRoles {
+		if _, ok := c.emergencyFP[role]; ok {
+			if c.emergency[role] == "" {
+				return nil, usagef("--ca-emergency-fingerprint %s needs --ca-emergency %s=FILE", role, role)
 			}
 		}
 	}
