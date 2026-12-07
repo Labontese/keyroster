@@ -122,6 +122,12 @@ func (d *DB) CAGenerations(ctx context.Context) ([]CAGeneration, error) {
 	return caGenerations(ctx, d.db)
 }
 
+// CAGenerationsTx returns every stored CA key generation inside tx, as
+// CAGenerations does (03-13). The tests pin it before it is written.
+func (d *DB) CAGenerationsTx(ctx context.Context, tx *sql.Tx) ([]CAGeneration, error) {
+	return nil, nil
+}
+
 func caGenerations(ctx context.Context, q queryer) ([]CAGeneration, error) {
 	rows, err := q.QueryContext(ctx, `SELECT role, generation, pubkey, alg, custody, location, created_at_us FROM ca_key_generations ORDER BY generation`)
 	if err != nil {

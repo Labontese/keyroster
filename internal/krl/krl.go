@@ -457,3 +457,10 @@ func InstallationKeys(b *trust.Bundle) (map[string]bool, error) {
 	}
 	return out, nil
 }
+
+// UnrevocableKeys returns the SSH wire encodings of the keys a revocation
+// by key must refuse, given b and the stored CA key generations (03-13).
+// The tests pin it before it is written.
+func UnrevocableKeys(b *trust.Bundle, stored [][]byte) (map[string]bool, error) {
+	return InstallationKeys(b)
+}

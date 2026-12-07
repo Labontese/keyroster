@@ -141,8 +141,8 @@ func TestRevokeRefusalText(t *testing.T) {
 			"keyroster revoke key FILE"}},
 		{"explicit_key_cap_reached", "403", `{"error":"explicit_key_cap_reached"}`, key, []string{"explicit_key_cap_reached", "nothing was revoked",
 			"docs/runbooks/revoke.md"}},
-		{"key_is_ca_of_this_installation", "403", `{"error":"key_is_ca_of_this_installation"}`, key, []string{"a key of this installation's trust bundle",
-			"emergency CA rotation", "nothing was revoked"}},
+		{"key_is_ca_of_this_installation", "403", `{"error":"key_is_ca_of_this_installation"}`, key, []string{"an active or next CA key",
+			"a CA key prepared on the signer", "Emergency: a CA key is compromised", "nothing was revoked"}},
 		{"subject_kind_unsupported", "403", `{"error":"subject_kind_unsupported"}`, nil, []string{"this signer does not revoke this kind of subject (subject_kind_unsupported)", "nothing was revoked"}},
 		{"subject_reserved", "403", `{"error":"subject_reserved"}`, nil, []string{"a subject revocation of a probe. name (subject_reserved)", "nothing was revoked"}},
 		{"revoke_installation_missing", "403", `{"error":"revoke_installation_missing"}`, nil, []string{"revoke_installation_missing",
@@ -173,9 +173,10 @@ func TestRevokeRefusalText(t *testing.T) {
 			if code == 0 || stdout != "" || strings.Contains(stderr, "is --admin-key a policy admin") || strings.Contains(stderr, "arrives in a later version") {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want a refusal", code, stdout, stderr)
 			}
+			// Every missing text is named, not only the first (03-13).
 			for _, w := range tc.want {
 				if !strings.Contains(stderr, w) {
-					t.Fatalf("stderr %q lacks %q", stderr, w)
+					t.Errorf("stderr %q lacks %q", stderr, w)
 				}
 			}
 		})
@@ -820,6 +821,59 @@ func TestRevokeKRLCheck(t *testing.T) {
 	})
 }
 
+// TestRevokeKeyCAKey (03-13): after a key revocation the verified KRL
+// lists, keyroster revoke key says what it does when the key is a retired
+// or draining CA key of the verified bundle, on the line after the check
+// and before the sshd line; for any other key it prints nothing new.
+// Each KRL is TestRevokeKRLCheck's, signed by the bundle's ops key.
+func TestRevokeKeyCAKey(t *testing.T) {
+	ok := serverclient.RevokeAnswer{KRLVersion: 3, RevokeLeaf: 8, PublishLeaf: 9}
+	// revokeKey serves e's bundle as version 2 changed by edit (nil: the
+	// genesis bundle unchanged), revokes key and returns the exit code and
+	// output.
+	revokeKey := func(t *testing.T, e *dirEnv, key ssh.PublicKey, edit func(*trust.Bundle)) (int, string, string) {
+		t.Helper()
+		if edit != nil {
+			e.serveRotated(t, 2, edit)
+		}
+		keyFile := filepath.Join(t.TempDir(), "key.pub")
+		writeTestFile(t, keyFile, ssh.MarshalAuthorizedKey(key))
+		e.serveRevokes(e.userKRLDoc(t, 3, 9, nil, nil, key), revokeOK(ok))
+		return run(t, "revoke", "key", keyFile)
+	}
+	// wantLine requires want on its own line of stdout, after the check
+	// line and before the sshd line.
+	wantLine := func(t *testing.T, code int, stdout, stderr, want string) {
+		t.Helper()
+		at := strings.Index(stdout, "\n"+want+"\n")
+		checked, sshd := strings.Index(stdout, "Checked: KRL v3 lists key "), strings.Index(stdout, "sshd refuses the key")
+		if code != 0 || at < 0 || checked < 0 || at < checked || sshd < at {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s\nwant the line %q after the check line and before the sshd line", code, stderr, stdout, want)
+		}
+	}
+	t.Run("retired_user_ca_line", func(t *testing.T) {
+		e := newDirEnv(t, 1, 1)
+		g1 := e.caKey(t, trust.RoleUser)
+		code, stdout, stderr := revokeKey(t, e, g1, rotatedUserCAs(t, "retired", time.Time{}, "active"))
+		wantLine(t, code, stdout, stderr, "This is the user CA key of generation 1, retired in trust bundle v2: every certificate it signed is refused, "+
+			"valid ones too, wherever this KRL is applied; the key takes one of the KRL's 1000 explicit-key slots for good.")
+	})
+	t.Run("draining_line", func(t *testing.T) {
+		e := newDirEnv(t, 1, 1)
+		g1 := e.caKey(t, trust.RoleUser)
+		code, stdout, stderr := revokeKey(t, e, g1, rotatedUserCAs(t, "draining", time.Now().Add(time.Hour), "active"))
+		wantLine(t, code, stdout, stderr, "This is the user CA key of generation 1, draining in trust bundle v2: every certificate it signed is refused, "+
+			"valid ones too, wherever this KRL is applied; the key takes one of the KRL's 1000 explicit-key slots for good.")
+	})
+	t.Run("plain_key_no_line", func(t *testing.T) {
+		e := newDirEnv(t, 1, 1)
+		code, stdout, stderr := revokeKey(t, e, newRevokeKey(t), rotatedUserCAs(t, "retired", time.Time{}, "active"))
+		if code != 0 || !strings.Contains(stdout, "Checked: KRL v3 lists key ") || strings.Contains(stdout, "This is the ") {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s\nwant the key revoked and no line %q", code, stderr, stdout, "This is the ...")
+		}
+	})
+}
+
 // hostKRLDoc is a served KRL document, version v at log entry logIndex,
 // signed by the bundle's ops key and issued now, listing serials under the
 // host CA key and keys explicitly.
@@ -1219,8 +1273,8 @@ func TestRevokeHost(t *testing.T) {
 		e, _ := hostRevokeEnv(t, 1, 1, directory.StatusActive, 1)
 		e.recordRevokes(t, e.hostKRLDoc(t, 9, 21, []uint64{5, 6, 7}), revokeOK(first), revokeRefusedAs(http.StatusForbidden, "key_is_ca_of_this_installation"), revokeOK(second))
 		code, _, stderr := run(t, "revoke", "host", "web1", "--yes", "--keys")
-		if code != 3 || !strings.Contains(stderr, "a key of this installation's trust bundle") {
-			t.Fatalf("exit %d, stderr %q", code, stderr)
+		if want := "an active or next CA key"; code != 3 || !strings.Contains(stderr, want) {
+			t.Fatalf("exit %d, stderr %q; want exit 3 and %q", code, stderr, want)
 		}
 	})
 	t.Run("no_keys_flag_no_key_requests", func(t *testing.T) {

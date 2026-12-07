@@ -1351,6 +1351,77 @@ func TestIsProbeKeyID(t *testing.T) {
 	}
 }
 
+// TestUnrevocableKeys (03-13): the set a revoke request may never name as
+// an explicit key holds every active and next CA key, the ops, log and
+// root keys, and every stored key the bundle does not name retired or
+// draining, and no retired or draining CA key; InstallationKeys of the
+// same bundle still holds every key it names.
+func TestUnrevocableKeys(t *testing.T) {
+	key := func(first byte) ssh.PublicKey {
+		_, pub := seedKey(t, first)
+		return pub
+	}
+	userActive, userNext, userRetired, hostDraining, hostActive := key(0x01), key(0x11), key(0x21), key(0x31), key(0x41)
+	ops, logKey, root1, root2, prepared := key(0x51), key(0x61), key(0x71), key(0x81), key(0x91)
+	ca := func(role string, k ssh.PublicKey, state string, gen uint32) trust.CAEntry {
+		e := trust.CAEntry{Role: role, Key: trust.FormatKey(k), Alg: k.Type(), Custody: "agent", State: state, Generation: gen}
+		if state == "draining" {
+			e.TrustedUntil = "2026-12-31T00:00:00Z"
+		}
+		return e
+	}
+	b := &trust.Bundle{
+		CAs: []trust.CAEntry{
+			ca(trust.RoleUser, userRetired, "retired", 1), ca(trust.RoleUser, userActive, "active", 2), ca(trust.RoleUser, userNext, "next", 3),
+			ca(trust.RoleHost, hostDraining, "draining", 1), ca(trust.RoleHost, hostActive, "active", 2),
+		},
+		OpsKey: trust.KeyEntry{Key: trust.FormatKey(ops)},
+		Log:    trust.LogEntry{Key: trust.FormatKey(logKey)},
+		Root:   trust.RootSet{Keys: []trust.RootKey{{Key: trust.FormatKey(root1)}, {Key: trust.FormatKey(root2)}}, Threshold: 1},
+	}
+	// member requires each key's membership in the set UnrevocableKeys
+	// returns for stored, or in set when it is given.
+	member := func(t *testing.T, set map[string]bool, stored [][]byte, want bool, keys ...ssh.PublicKey) {
+		t.Helper()
+		if set == nil {
+			var err error
+			if set, err = UnrevocableKeys(b, stored); err != nil {
+				t.Fatalf("UnrevocableKeys: %v", err)
+			}
+		}
+		for _, k := range keys {
+			if got := set[string(k.Marshal())]; got != want {
+				t.Errorf("key %s: in the set = %t, want %t", ssh.FingerprintSHA256(k), got, want)
+			}
+		}
+	}
+	t.Run("active_and_next_in", func(t *testing.T) {
+		member(t, nil, nil, true, userActive, userNext, hostActive)
+	})
+	t.Run("retired_and_draining_left_out", func(t *testing.T) {
+		member(t, nil, nil, false, userRetired, hostDraining)
+	})
+	t.Run("ops_log_roots_in", func(t *testing.T) {
+		member(t, nil, nil, true, ops, logKey, root1, root2)
+	})
+	t.Run("installation_keys_unchanged", func(t *testing.T) {
+		set, err := InstallationKeys(b)
+		if err != nil {
+			t.Fatalf("InstallationKeys: %v", err)
+		}
+		member(t, set, nil, true, userRetired, userActive, userNext, hostDraining, hostActive, ops, logKey, root1, root2)
+	})
+	t.Run("stored_prepared_in", func(t *testing.T) {
+		member(t, nil, [][]byte{prepared.Marshal()}, true, prepared)
+	})
+	t.Run("stored_retired_and_draining_left_out", func(t *testing.T) {
+		member(t, nil, [][]byte{userRetired.Marshal(), hostDraining.Marshal()}, false, userRetired, hostDraining)
+	})
+	t.Run("stored_active_in", func(t *testing.T) {
+		member(t, nil, [][]byte{userActive.Marshal()}, true, userActive)
+	})
+}
+
 // mustParseKeyID is cert.ParseKeyID that fails the test on an error.
 func mustParseKeyID(t *testing.T, s string) cert.KeyID {
 	t.Helper()

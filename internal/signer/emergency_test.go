@@ -1,0 +1,305 @@
+//go:build linux
+
+package signer
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/Labontese/keyroster/internal/directory"
+	"github.com/Labontese/keyroster/internal/keystore"
+	"github.com/Labontese/keyroster/internal/keystore/software"
+	"github.com/Labontese/keyroster/internal/signerdb"
+	"github.com/Labontese/keyroster/internal/trust"
+	"github.com/Labontese/keyroster/internal/wire"
+)
+
+// emergencyDocsDB returns the root-signed emergency successor of the
+// bundle installed in db for role, built by trust.BuildSuccessor at
+// issuedAt with the installed policy unchanged, signed by root: fresh, when
+// given, becomes the role's active entry; otherwise the role's next entry
+// is promoted (03-13).
+func emergencyDocsDB(t *testing.T, db *signerdb.DB, root ssh.Signer, issuedAt time.Time, role string, fresh *signerdb.CAGeneration) [4][]byte {
+	t.Helper()
+	sb, err := db.LatestBundle(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := trust.ParseBundle(sb.Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	em := trust.CAEmergency{Role: role}
+	if fresh != nil {
+		e := nextEntry(t, *fresh)
+		em.Fresh = &e
+	}
+	next, err := trust.BuildSuccessor(prev, sb.Bundle, sb.Policy, trust.SuccessorOptions{
+		Roots: prev.Root.Keys, Threshold: prev.Root.Threshold, Policy: sb.Policy,
+		IssuedAt: issuedAt.UTC().Format(trust.TimeFormat), InstallationID: prev.InstallationID,
+		CAEmergency: []trust.CAEmergency{em},
+	})
+	if err != nil {
+		t.Fatalf("BuildSuccessor: %v", err)
+	}
+	pol, err := trust.ParsePolicy(sb.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return docs4(t, next, pol, root)
+}
+
+// prepare prepares the next generation of each of roles, in order, with
+// the signer stopped, and starts it again on the kit's backend; no
+// ceremony follows (03-13).
+func (k *swKit) prepare(t *testing.T, roles ...keystore.Role) []signerdb.CAGeneration {
+	t.Helper()
+	var gens []signerdb.CAGeneration
+	k.stopped(t, func(db *signerdb.DB) {
+		for _, r := range roles {
+			g, err := PrepareGeneration(context.Background(), db, k.gb, r, "", k.clk.Now)
+			if err != nil {
+				t.Fatalf("PrepareGeneration(%s): %v", r, err)
+			}
+			gens = append(gens, g)
+		}
+	})
+	return gens
+}
+
+// emergency installs, at a ceremony time and without the log's
+// checkpoint (no --previous), the emergency successor of role that
+// emergencyDocsDB builds, and requires that it installs with no drain note
+// and that the signer starts again on the kit's backend (03-13).
+func (k *swKit) emergency(t *testing.T, role string, fresh *signerdb.CAGeneration) {
+	t.Helper()
+	at := k.ceremonyTime(t)
+	notes, err := k.install(t, emergencyDocsDB(t, k.e.db, k.e.fx.Root, at, role, fresh), false)
+	if err != nil {
+		t.Fatalf("the emergency install: %v", err)
+	}
+	if len(notes) != 0 {
+		t.Fatalf("drain notes %+v after an emergency install, want none", notes)
+	}
+}
+
+// freshUser prepares user generation 2 and installs the user emergency
+// that makes it active, generation 1 retired, and returns generation 2
+// (03-13).
+func freshUser(t *testing.T, k *swKit) signerdb.CAGeneration {
+	t.Helper()
+	g := k.prepare(t, keystore.RoleUser)[0]
+	k.emergency(t, trust.RoleUser, &g)
+	return g
+}
+
+// keyRevoke is a key revocation of key, created now on re's clock with a
+// fresh request ID and signed by re's first admin (03-13).
+func keyRevoke(t *testing.T, re *revokeEnv, key []byte) *wire.RevokeRequest {
+	t.Helper()
+	req := &wire.RevokeRequest{InstallationID: re.fx.InstallationID, Target: wire.TargetKey, Key: key, CreatedAt: uint64(re.clock.Now().Unix()), Reason: "test"} //nolint:gosec // G115: after 1970
+	if _, err := rand.Read(req.RequestID[:]); err != nil {
+		t.Fatal(err)
+	}
+	return re.signed(req, re.fx.Admins[0])
+}
+
+// requireIssuesWith issues a user certificate through k's signer and
+// requires that the key of gen signed it (03-13).
+func requireIssuesWith(t *testing.T, k *swKit, gen []byte) {
+	t.Helper()
+	c := k.issueAdmin(t, wire.CARoleUser, 600)
+	if !bytes.Equal(c.SignatureKey.Marshal(), gen) {
+		t.Fatalf("the certificate is signed by %s, want %s", ssh.FingerprintSHA256(c.SignatureKey), fingerprintOfWire(gen))
+	}
+}
+
+// TestEmergencyInstall (03-13): the signer installs an emergency successor
+// of either shape without --previous, starts with the retired key still
+// held and with its key file gone, and signs with the new key; a serial
+// revocation made before the install stays in the KRL it publishes after
+// it. A key revocation of a retired or draining CA key is accepted, and one
+// of the active or a next CA key, or of a prepared key that the bundle
+// does not name retired or draining (of any role, an abandoned one
+// included), is refused key_is_ca_of_this_installation, the generations
+// read in the revoke transaction. Machine and probe issuance still refuse
+// the retired CA key as a subject key.
+func TestEmergencyInstall(t *testing.T) {
+	t.Run("fresh_installs_and_issues_with_new_key", func(t *testing.T) {
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		k := newSwKit(re)
+		re.revokeAny(t, &wire.RevokeRequest{Target: wire.TargetSerial, CARole: wire.CARoleUser, Serial: re.serial})
+		g1 := re.fx.Roles[keystore.RoleUser].PublicKey().Marshal()
+		g := freshUser(t, k)
+		b, _ := installedDocs(t, k.e.db)
+		if b.Version != 2 || trust.ActiveCA(b, trust.RoleUser).Generation != 2 || caEntry(t, b, trust.RoleUser).State != "retired" {
+			t.Fatalf("installed bundle v%d with active user generation %d and user generation 1 %s, want v2, generation 2 and retired",
+				b.Version, trust.ActiveCA(b, trust.RoleUser).Generation, caEntry(t, b, trust.RoleUser).State)
+		}
+		requireIssuesWith(t, k, g.PublicKey)
+		// A KRL published after the install is still built from every row
+		// (03-03): a key revocation publishes one, and it lists the serial
+		// revoked before the install.
+		other := newKeyWire(t)
+		re.revokeAny(t, &wire.RevokeRequest{Target: wire.TargetKey, Key: other})
+		if p := k.e.parsedKRL(t); !p.RevokesSerial(g1, re.serial) || !p.RevokesKey(other) {
+			t.Fatalf("the KRL published after the emergency install lacks serial %d under user generation 1 or the key revoked after it", re.serial)
+		}
+	})
+	t.Run("next_promoted_installs_without_previous", func(t *testing.T) {
+		k := newSwKit(newRevokeEnv(t, 1, 1, testInstallationID))
+		gens := k.ceremony1(t, k.ceremonyTime(t), keystore.RoleUser)
+		k.emergency(t, trust.RoleUser, nil)
+		b, _ := installedDocs(t, k.e.db)
+		if a := trust.ActiveCA(b, trust.RoleUser); a.Generation != 2 || a.Key != formatWire(t, gens[0].PublicKey) {
+			t.Fatalf("the active user entry is generation %d (%s), want the promoted generation 2", a.Generation, a.Key)
+		}
+		requireIssuesWith(t, k, gens[0].PublicKey)
+	})
+	t.Run("held_retired_key_does_not_stop_start", func(t *testing.T) {
+		k := newSwKit(newRevokeEnv(t, 1, 1, testInstallationID))
+		g := freshUser(t, k)
+		fp1 := ssh.FingerprintSHA256(k.e.fx.Roles[keystore.RoleUser].PublicKey())
+		if !k.gb.held(fp1) {
+			t.Fatalf("the backend no longer holds the retired key %s", fp1)
+		}
+		if err := k.start(t, k.gb); err != nil {
+			t.Fatalf("start with the retired key %s held: %v", fp1, err)
+		}
+		requireIssuesWith(t, k, g.PublicKey)
+	})
+	t.Run("retired_key_file_deleted_start_and_sign", func(t *testing.T) {
+		// The software backend's file check over a state directory whose
+		// generation-1 user key file is removed; the double drops that key
+		// too, so a start that opened the retired key would fail.
+		k := newSwKit(newRevokeEnv(t, 1, 1, testInstallationID))
+		g := freshUser(t, k)
+		dir := t.TempDir()
+		file := filepath.Join(dir, "software", "user.age")
+		if err := os.Mkdir(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("generation 1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		k.gb.drop(t, keystore.RoleUser, 1)
+		if held, err := software.GenerationHeld(dir, keystore.RoleUser, 1); err != nil || held {
+			t.Fatalf("the software backend holds generation 1 of user: %t, %v; want the file gone", held, err)
+		}
+		if err := k.start(t, softwareHolds{genBackend: k.gb, stateDir: dir}); err != nil {
+			t.Fatalf("start with the retired key's file gone: %v", err)
+		}
+		requireIssuesWith(t, k, g.PublicKey)
+	})
+	t.Run("installation_keys_keep_retired", func(t *testing.T) {
+		k := newSwKit(newRevokeEnv(t, 1, 1, testInstallationID))
+		freshUser(t, k)
+		g1 := k.e.fx.Roles[keystore.RoleUser].PublicKey()
+		if !k.e.s.installationKeys[string(g1.Marshal())] {
+			t.Fatalf("the signer's installation keys lack the retired user CA key %s", ssh.FingerprintSHA256(g1))
+		}
+	})
+	t.Run("revoke_retired_ca_key_accepted", func(t *testing.T) {
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		k := newSwKit(re)
+		freshUser(t, k)
+		g1 := re.fx.Roles[keystore.RoleUser].PublicKey().Marshal()
+		re.revokeAny(t, &wire.RevokeRequest{Target: wire.TargetKey, Key: g1})
+		if !k.e.parsedKRL(t).RevokesKey(g1) {
+			t.Fatal("the published KRL does not list the retired user CA key")
+		}
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit of the revocation of the retired key: %v", err)
+		}
+	})
+	t.Run("revoke_new_active_key_refused", func(t *testing.T) {
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		g := freshUser(t, newSwKit(re))
+		re.refusedRevoke(keyRevoke(t, re, g.PublicKey), "key_is_ca_of_this_installation")
+	})
+	t.Run("revoke_next_ca_key_refused", func(t *testing.T) {
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		k := newSwKit(re)
+		gens := k.ceremony1(t, k.ceremonyTime(t), keystore.RoleUser)
+		re.refusedRevoke(keyRevoke(t, re, gens[0].PublicKey), "key_is_ca_of_this_installation")
+	})
+	t.Run("revoke_draining_ca_key_accepted", func(t *testing.T) {
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		k := newSwKit(re)
+		at := k.ceremonyTime(t)
+		k.ceremony1(t, at, keystore.RoleUser)
+		k.at(t, at.Add(10*time.Second))
+		if _, err := k.install(t, k.switchDocs(t, at, 0, trust.RoleUser), true); err != nil {
+			t.Fatalf("the switch install: %v", err)
+		}
+		b, _ := installedDocs(t, k.e.db)
+		if caEntry(t, b, trust.RoleUser).State != "draining" {
+			t.Fatalf("user generation 1 is %s after the switch, want draining", caEntry(t, b, trust.RoleUser).State)
+		}
+		g1 := re.fx.Roles[keystore.RoleUser].PublicKey().Marshal()
+		re.revokeAny(t, &wire.RevokeRequest{Target: wire.TargetKey, Key: g1})
+		if !k.e.parsedKRL(t).RevokesKey(g1) {
+			t.Fatal("the published KRL does not list the draining user CA key")
+		}
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit of the revocation of the draining key: %v", err)
+		}
+	})
+	t.Run("revoke_prepared_key_refused", func(t *testing.T) {
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		k := newSwKit(re)
+		g := k.prepare(t, keystore.RoleUser)[0]
+		re.refusedRevoke(keyRevoke(t, re, g.PublicKey), "key_is_ca_of_this_installation")
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit after the refusal: %v", err)
+		}
+	})
+	t.Run("revoke_abandoned_prepared_key_refused", func(t *testing.T) {
+		// Generations 2 and 3 are prepared and the emergency makes 3
+		// active: 2, older than the active one, is named by no bundle.
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		k := newSwKit(re)
+		gens := k.prepare(t, keystore.RoleUser, keystore.RoleUser)
+		k.emergency(t, trust.RoleUser, &gens[1])
+		re.refusedRevoke(keyRevoke(t, re, gens[0].PublicKey), "key_is_ca_of_this_installation")
+	})
+	t.Run("revoke_prepared_key_of_other_role_refused", func(t *testing.T) {
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		g := newSwKit(re).prepare(t, keystore.RoleHost)[0]
+		re.refusedRevoke(keyRevoke(t, re, g.PublicKey), "key_is_ca_of_this_installation")
+	})
+	t.Run("retired_ca_key_machine_refused", func(t *testing.T) {
+		// The directory first: m.restart starts the signer on the env's
+		// own backend, which lacks the kit's new generation.
+		m := newMachineEnv(t)
+		mk := newSwKit(m.revokeEnv)
+		old := m.fx.Roles[keystore.RoleUser]
+		doc, sigs := m.machineDirectory(t, func(d *directory.Directory) {
+			d.Machines = append(d.Machines, directory.Machine{Name: "olduser", Key: trust.FormatKey(old.PublicKey()), Roles: []string{"deploy"},
+				MaxTTLSeconds: 3600, Status: directory.StatusActive})
+		})
+		m.seedDirectory(t, doc, sigs)
+		m.docs = append(m.docs, doc)
+		m.restart(t)
+		freshUser(t, mk)
+		m.refusedMachine(t, m.machineReq(old, "olduser"), "machine_key_unusable", wire.CodeRefused)
+	})
+	t.Run("retired_ca_key_probe_refused", func(t *testing.T) {
+		h := newHostEnv(t, 90)
+		old := h.fx.Roles[keystore.RoleUser]
+		freshUser(t, newSwKit(h.revokeEnv))
+		r, _ := h.probeReq(h.ed, "web1", true)
+		r.ProbeKey = old.PublicKey().Marshal()
+		h.refusedProbe(t, h.probeSign(r, h.ed, old, wire.ProbePoPNamespace, wire.ProbePoPNamespace), "probe_key_unusable", wire.CodeRefused)
+	})
+}
