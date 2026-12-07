@@ -48,7 +48,8 @@ const maxHostLifetimeSeconds = 2592000
 //  12. CapSeconds is min(2592000, the host cap in force) and the
 //     certificate's lifetime, and cert.HostCertRecent, the signer's own
 //     rule, with the certificate's issuance second as now, the cap and the
-//     directory version in force and the entry's principals, allows it
+//     directory version in force and the entry's principals and the
+//     certificate's signing key, allows it
 //     (host_cert_recent and cert_revoked, keyed by host key, Q-09-2,
 //     Q-09-5, Q-09-6).
 //

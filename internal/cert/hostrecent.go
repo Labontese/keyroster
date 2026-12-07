@@ -1,6 +1,7 @@
 package cert
 
 import (
+	"bytes"
 	"slices"
 
 	"golang.org/x/crypto/ssh"
@@ -34,6 +35,10 @@ type HostPrev struct {
 //   - "cert_revoked" while prev is revoked and no newer directory version
 //     than the one in force when it was revoked is installed (Q-09-5); ""
 //     once one is;
+//   - "" when prev and signedBy are both given and prev was signed by
+//     another key than signedBy, the key that signs the new certificate: a
+//     change of the host CA key lifts the bound once per host key per
+//     change (03-13); a nil on either side keeps the rule below;
 //   - "" when the principals differ (as sorted lists) and prev was issued
 //     under an older directory version: an admin-signed principal change
 //     lifts the bound once per host key per directory version (Q-09-2);
@@ -45,7 +50,9 @@ type HostPrev struct {
 //   - "" otherwise, and for no prev.
 //
 // The signer passes uint64(now.Unix()), the instant it gives cert.Build;
-// audit passes the new certificate's ValidAfter + 300.
+// audit passes the new certificate's ValidAfter + 300. The signer passes its
+// host CA key in force as signedBy; audit passes the new certificate's
+// SignatureKey.
 func HostCertRecent(prev HostPrev, now, capInForce, curDir uint64, principals []string, signedBy ssh.PublicKey) string {
 	if prev.Cert == nil {
 		return ""
@@ -54,6 +61,13 @@ func HostCertRecent(prev HostPrev, now, capInForce, curDir uint64, principals []
 		if curDir <= prev.RevokedAtDir {
 			return "cert_revoked"
 		}
+		return ""
+	}
+	// A change of the key that signs host certificates (an emergency
+	// replacement or a switch of the host CA, 03-13) lifts the window once:
+	// the new certificate becomes prev, so a second request inside its
+	// window is re-delivered.
+	if prev.Cert.SignatureKey != nil && signedBy != nil && !bytes.Equal(prev.Cert.SignatureKey.Marshal(), signedBy.Marshal()) {
 		return ""
 	}
 	if !sameSorted(prev.Cert.ValidPrincipals, principals) && prev.IssuedUnderDir < curDir {

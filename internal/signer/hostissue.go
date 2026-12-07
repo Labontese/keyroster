@@ -159,6 +159,8 @@ func (s *Signer) issueHostLocked(ctx context.Context, peer Peer, req *wire.HostI
 	// window the latest certificate is re-delivered instead of re-issued,
 	// also while the clock is below the serial high-water mark (a
 	// re-delivery draws no serial).
+	// A change of the CA key that signs lifts the window once (cert.HostCertRecent, 03-13): that request draws a serial, so below the serial
+	// high-water mark it is refused clock_regression instead of re-delivered.
 	if latest, ok := s.loaded.hosts.latest[trust.FormatKey(hostKey)]; ok {
 		nowSecs := uint64(max(s.clock().Unix(), 0))
 		switch cert.HostCertRecent(latest.prev(), nowSecs, capInForce, s.directoryVersion, entry.Principals, caKey.PublicKey()) {
