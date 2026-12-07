@@ -46,7 +46,7 @@ type HostPrev struct {
 //
 // The signer passes uint64(now.Unix()), the instant it gives cert.Build;
 // audit passes the new certificate's ValidAfter + 300.
-func HostCertRecent(prev HostPrev, now, capInForce, curDir uint64, principals []string) string {
+func HostCertRecent(prev HostPrev, now, capInForce, curDir uint64, principals []string, signedBy ssh.PublicKey) string {
 	if prev.Cert == nil {
 		return ""
 	}

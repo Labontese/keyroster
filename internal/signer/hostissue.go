@@ -113,7 +113,7 @@ func (s *Signer) HostIssue(ctx context.Context, peer Peer, req *wire.HostIssueRe
 		// no new leaf (Q-09-4).
 		d := ""
 		if haveLatest {
-			d = cert.HostCertRecent(latest.prev(), uint64(max(now.Unix(), 0)), capInForce, s.directoryVersion, entry.Principals)
+			d = cert.HostCertRecent(latest.prev(), uint64(max(now.Unix(), 0)), capInForce, s.directoryVersion, entry.Principals, caKey.PublicKey())
 		}
 		switch {
 		case haveLatest && latest.reqSHA256 == sha256.Sum256(signed) && d != "cert_revoked" && !latest.revoked && uint64(max(now.Unix(), 0)) < latest.cert.ValidBefore:
@@ -161,7 +161,7 @@ func (s *Signer) issueHostLocked(ctx context.Context, peer Peer, req *wire.HostI
 	// re-delivery draws no serial).
 	if latest, ok := s.loaded.hosts.latest[trust.FormatKey(hostKey)]; ok {
 		nowSecs := uint64(max(s.clock().Unix(), 0))
-		switch cert.HostCertRecent(latest.prev(), nowSecs, capInForce, s.directoryVersion, entry.Principals) {
+		switch cert.HostCertRecent(latest.prev(), nowSecs, capInForce, s.directoryVersion, entry.Principals, caKey.PublicKey()) {
 		case "cert_revoked":
 			return nil, refusalErr(wire.CodeRefused, "cert_revoked", nil)
 		case "host_cert_recent":

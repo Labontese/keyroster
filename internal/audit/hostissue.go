@@ -172,7 +172,7 @@ func verifyHostIssue(index uint64, body *tlog.HostIssueBody, leafMicros uint64, 
 	if body.CapSeconds != capInForce {
 		return nil, fmt.Errorf("entry records CapSeconds %d, but min(%d, the host cap %d s in force) is %d", body.CapSeconds, maxHostLifetimeSeconds, rawCap, capInForce)
 	}
-	switch d := cert.HostCertRecent(hosts.prev(trust.FormatKey(hostKey)), issuedSecs, rawCap, ds.version, entry.Principals); d {
+	switch d := cert.HostCertRecent(hosts.prev(trust.FormatKey(hostKey)), issuedSecs, rawCap, ds.version, entry.Principals, c.SignatureKey); d {
 	case "cert_revoked":
 		return nil, fmt.Errorf("the latest host certificate of key %s is revoked and no newer directory version is installed, so the signer refuses it (cert_revoked)", ssh.FingerprintSHA256(hostKey))
 	case "host_cert_recent":

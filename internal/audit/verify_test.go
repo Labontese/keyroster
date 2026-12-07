@@ -3976,6 +3976,24 @@ func (hf *hostFixture) wantPass(t *testing.T) *Report {
 	return rep
 }
 
+// hostCAChange installs a version 2 successor whose host CA entry of
+// generation 1 is retired and whose new generation 2 entry, of a fresh key,
+// is active, and makes that key hf.hostCA (03-13). The fixture logs no
+// ca_init, so the new active entry needs no ca_generation.
+func (hf *hostFixture) hostCAChange() {
+	hf.t.Helper()
+	k := newSigner(hf.t, "ed25519")
+	next := hf.successor(hf.docs, func(b *trust.Bundle) {
+		b.CAs = slices.Clone(b.CAs)
+		at := slices.IndexFunc(b.CAs, func(c trust.CAEntry) bool { return c.Role == trust.RoleHost && c.Generation == 1 })
+		b.CAs[at].State = "retired"
+		e := trust.CAEntry{Role: trust.RoleHost, Key: trust.FormatKey(k.PublicKey()), Alg: k.PublicKey().Type(), Custody: "agent", State: "active", Generation: 2}
+		b.CAs = slices.Insert(b.CAs, at+1, e)
+	})
+	hf.addBundle(hf.signDocs(next, hf.pol, hf.root))
+	hf.hostCA = k
+}
+
 // TestVerifyHostIssue: audit verify re-proves every host_issue entry from
 // the log alone, with the signer's rules (03-09).
 func TestVerifyHostIssue(t *testing.T) {
@@ -4053,6 +4071,25 @@ func TestVerifyHostIssue(t *testing.T) {
 	t.Run("recent_fails", func(t *testing.T) {
 		hf := newHostFixture(t, 90)
 		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantFail(t, "host_cert_recent")
+	})
+	t.Run("host_ca_change_issues_at_once_passes", func(t *testing.T) {
+		hf := newHostFixture(t, 90)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.hostCAChange()
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+	})
+	t.Run("host_ca_change_second_inside_new_window_fails", func(t *testing.T) {
+		hf := newHostFixture(t, 90)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.hostCAChange()
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
 		hf.advance(10 * time.Second)
 		hf.addHost(hf.key, nil, nil, nil)
 		hf.wantFail(t, "host_cert_recent")

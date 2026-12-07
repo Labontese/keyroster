@@ -19,6 +19,7 @@ import (
 	"github.com/Labontese/keyroster/internal/keystore"
 	"github.com/Labontese/keyroster/internal/keystore/software"
 	"github.com/Labontese/keyroster/internal/signerdb"
+	"github.com/Labontese/keyroster/internal/tlog"
 	"github.com/Labontese/keyroster/internal/trust"
 	"github.com/Labontese/keyroster/internal/wire"
 )
@@ -365,5 +366,70 @@ func TestEmergencyPrepare(t *testing.T) {
 				t.Fatalf("PrepareGeneration of another key = generation %d, %v; want generation 2", g.Generation, err)
 			}
 		})
+	})
+}
+
+// TestEmergencyHostCert (03-13): after an emergency install of the host CA,
+// a host key's new request inside its latest certificate's window gets a
+// certificate of the new key, and a second request inside that
+// certificate's window gets it back; under one key the window holds as
+// before.
+func TestEmergencyHostCert(t *testing.T) {
+	// replaced issues c1 to web1's key, then 10 s later, with the signer
+	// stopped, prepares host generation 2 and installs the emergency that
+	// makes it active, and issues again inside c1's window: it requires c2
+	// signed by generation 2's key, with a serial and a leaf index above
+	// c1's, and returns the env, the kit, c2 and its response.
+	replaced := func(t *testing.T) (*hostEnv, *swKit, *ssh.Certificate, *wire.IssueResponse) {
+		t.Helper()
+		h := newHostEnv(t, 90)
+		k := newSwKit(h.revokeEnv)
+		c1, r1 := h.mustHost(h.hostReq(h.ed, "web1"))
+		h.tickTo(issuedSecs(c1) + 10)
+		g := k.prepare(t, keystore.RoleHost)[0]
+		k.emergency(t, trust.RoleHost, &g)
+		c2, r2 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if !bytes.Equal(c2.SignatureKey.Marshal(), g.PublicKey) {
+			t.Fatalf("the certificate %d s after c1, after the host CA change, is signed by %s, want generation 2's key %s",
+				issuedSecs(c2)-issuedSecs(c1), ssh.FingerprintSHA256(c2.SignatureKey), fingerprintOfWire(g.PublicKey))
+		}
+		if r2.Serial <= r1.Serial || r2.LeafIndex <= r1.LeafIndex {
+			t.Fatalf("c2 has serial %d and leaf %d, want both above c1's serial %d and leaf %d", r2.Serial, r2.LeafIndex, r1.Serial, r1.LeafIndex)
+		}
+		return h, k, c2, r2
+	}
+	t.Run("new_key_issues_inside_old_window", func(t *testing.T) {
+		_, k, _, _ := replaced(t)
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit of the host certificate of the new key: %v", err)
+		}
+	})
+	t.Run("second_inside_new_window_redelivered", func(t *testing.T) {
+		h, k, c2, r2 := replaced(t)
+		before := h.leafCount(tlog.KindHostIssue)
+		h.tickTo(issuedSecs(c2) + 10)
+		c3, r3 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if !bytes.Equal(c3.Marshal(), c2.Marshal()) || r3.Serial != r2.Serial || r3.LeafIndex != r2.LeafIndex {
+			t.Fatalf("a new request 10 s after c2 got serial %d and leaf %d, want c2 back (serial %d, leaf %d)", r3.Serial, r3.LeafIndex, r2.Serial, r2.LeafIndex)
+		}
+		if n := h.leafCount(tlog.KindHostIssue); n != before {
+			t.Fatalf("%d host_issue leaves after the re-delivery, want %d", n, before)
+		}
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit after the re-delivery: %v", err)
+		}
+	})
+	t.Run("same_key_inside_window_redelivered", func(t *testing.T) {
+		h := newHostEnv(t, 90)
+		c1, r1 := h.mustHost(h.hostReq(h.ed, "web1"))
+		before := h.leafCount(tlog.KindHostIssue)
+		h.tickTo(issuedSecs(c1) + 10)
+		c2, r2 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if !bytes.Equal(c2.Marshal(), c1.Marshal()) || r2.Serial != r1.Serial || r2.LeafIndex != r1.LeafIndex {
+			t.Fatalf("a new request 10 s after c1 under the same key got serial %d and leaf %d, want c1 back (serial %d, leaf %d)", r2.Serial, r2.LeafIndex, r1.Serial, r1.LeafIndex)
+		}
+		if n := h.leafCount(tlog.KindHostIssue); n != before {
+			t.Fatalf("%d host_issue leaves after the re-delivery, want %d", n, before)
+		}
 	})
 }
