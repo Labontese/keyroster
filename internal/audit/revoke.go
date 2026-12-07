@@ -168,7 +168,9 @@ func (rs *revocations) groupCut(g *subjectGroup) error {
 //     (krl.RoleCAKeys) under which the log issued a certificate with that
 //     key ID, each with the latest ValidBefore of those certificates, and
 //     at least one (key_id_not_issued); key, the request's key, which must
-//     not be a key of the bundle in force (krl.InstallationKeys) and must
+//     not be an active or next CA key or the ops, log or root key of the
+//     bundle in force, nor a logged CA key generation that bundle does not
+//     name retired or draining (krl.UnrevocableKeys, 03-13) and must
 //     keep the log's explicit keys within krl.CheckExplicitKeys
 //     (explicit_key_cap_reached); subject user, the (CA key, serial,
 //     ValidBefore) of every certificate the issue and login_issue entries
@@ -276,12 +278,16 @@ func verifyRevoke(index uint64, body *tlog.RevokeBody, leafMicros uint64, a *anc
 				req.KeyID, req.CARole, a.bundle.Version)
 		}
 	case wire.TargetKey:
-		own, err := krl.InstallationKeys(a.bundle)
+		stored := make([][]byte, 0, len(a.gens.keys))
+		for k := range a.gens.keys {
+			stored = append(stored, []byte(k))
+		}
+		own, err := krl.UnrevocableKeys(a.bundle, stored)
 		if err != nil {
 			return fmt.Errorf("trust bundle v%d: %w", a.bundle.Version, err)
 		}
 		if own[string(req.Key)] {
-			return fmt.Errorf("revokes key %s, a key of trust bundle v%d, which the signer refuses (key_is_ca_of_this_installation)",
+			return fmt.Errorf("revokes key %s, an active or next CA key or the ops, log or root key of trust bundle v%d, or a logged CA key generation that bundle does not name retired or draining, which the signer refuses (key_is_ca_of_this_installation)",
 				keyFingerprint(req.Key), a.bundle.Version)
 		}
 		revoked := [][]byte{req.Key}

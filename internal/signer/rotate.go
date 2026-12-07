@@ -25,7 +25,7 @@ import (
 // the runbook and the operator search for.
 var (
 	// ErrRotationRole refuses a role whose generations are not supported:
-	// ops and log keys rotate in 03-13.
+	// ops and log keys rotate in 03-13c and 03-13b.
 	ErrRotationRole = errors.New("rotation_role_not_supported")
 	// ErrRotationBackend refuses a stored backend name that is not a
 	// registered keystore backend.
@@ -89,7 +89,7 @@ func PrepareGeneration(ctx context.Context, db *signerdb.DB, be keystore.Backend
 	} else if err != nil {
 		return signerdb.CAGeneration{}, err
 	}
-	// The log key is still generation 1 (03-13 rotates it).
+	// The log key is still generation 1 (03-13b rotates it).
 	logKey, err := openRoleKey(be, caKeys, "log")
 	if err != nil {
 		return signerdb.CAGeneration{}, err
@@ -107,7 +107,7 @@ func checkRotationRole(role keystore.Role) error {
 	case keystore.RoleUser, keystore.RoleHost, keystore.RoleMachine:
 		return nil
 	case keystore.RoleOps, keystore.RoleLog:
-		return fmt.Errorf("%w: role %s: ops and log key generations arrive in 03-13", ErrRotationRole, role)
+		return fmt.Errorf("%w: role %s: log key generations arrive in 03-13b and ops key generations in 03-13c", ErrRotationRole, role)
 	default:
 		return fmt.Errorf("%w: unknown role %q (user, host or machine)", ErrRotationRole, role)
 	}
