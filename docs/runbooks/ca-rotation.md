@@ -70,7 +70,7 @@ With the piv backend, prepare generates the key on the card in the first
 slot in 0x87 to 0x95 that no generation row records, and prints that slot
 on the console after `prepare file:`, as `location: 87` for the first
 rotation. There are 15 slots in all, shared by every role's later
-generations and, from 03-13, by the ops and log keys. A slot is never
+generations and, from 03-13b and 03-13c, by the log and ops keys. A slot is never
 reused, even after retire-key emptied or overwrote it, and prepare refuses
 `piv_no_free_slot` when none is left: a rotation never changes custody,
 so a card with no free slot rotates no further. The person who reads the
@@ -872,7 +872,213 @@ The residuals, which the signer and audit do not cover:
   log itself; both are covered by signer-install.md "Restore from before
   the last switch", by the runbook and not by the signer.
 
-An emergency retire, the only early end of a draining key, is 03-13's.
+An emergency replacement, the only way a draining entry ends before its
+trusted until, is described in "Emergency: a CA key is compromised"
+below; revoking the key by key cuts its certificates off but leaves the
+entry draining.
+
+## Emergency: a CA key is compromised
+
+Use this when the active key of the user, host or machine CA, or its
+draining key, is known or suspected to be in someone else's hands. One
+root ceremony replaces the two above: its successor retires the
+compromised key with no drain and makes another key of the role active.
+Every certificate the old key signed, valid ones included, stops working
+on a host as soon as that host applies the successor, and on every host
+that applies the KRL once the old key is revoked by key (below). Logins
+by certificate are expected to fail for a while: the no-failed-login
+guarantee of a normal rotation does not hold here. Two waits of a normal
+rotation are skipped on purpose: the drain that ceremony 2 starts ("The
+drain"), and for the host CA the gate of "The host CA" before ceremony 2.
+
+A replacement helps only once the attacker no longer reaches the signer
+host, its backend or the backend's unlock secret (the passphrase, PIN or
+agent socket): the new key is created in the same backend, with the
+custody of the role's generation 1, because a rotation never changes
+custody.
+
+**The replacement key** is either the role's next key, when ceremony 1
+already added one and you do not suspect it (it lives in the same signer
+backend as the compromised key, so judge that first), or a key prepared
+now as in "1. Prepare the next key", with a second person reading its
+fingerprint from the signer console. One role per ceremony unless more
+than one key is compromised: a successor that replaces the user and the
+machine CA together leaves the hosts with no user CA key at all for the
+intermediate step.
+
+**Check a prepared key against the KRL before the ceremony.** Prepare
+refuses a key that this signer's KRL already revokes by key
+(`rotation_key_revoked`), and the signer refuses to revoke a prepared key
+by key. As a last check of the file on the transfer medium, copy the
+prepare file (it holds only public data) to a host that runs the agent
+and run, as root:
+
+```
+sed -n 's/.*"key":"\([^"]*\)".*/\1/p' user-g3.json > new-ca.pub
+ssh-keygen -Q -f /etc/ssh/keyroster/current/revoked.krl new-ca.pub
+```
+
+It must report `ok` and exit 0. `REVOKED` (exit 1) means the KRL revokes
+the key by key: stop, and prepare another key. The host's KRL is the one
+it last applied. UNVERIFIED: no test runs this check.
+
+### Sign the emergency successor
+
+With a prepared key, every root that signs runs:
+
+```
+keyroster root sign --prev /media/transfer/prev --prev-sha256 <recorded sha256> \
+  --roots roots.pub --threshold <N> --policy /media/transfer/prev/policy.json \
+  --out-dir /media/transfer/succ --agent-key SHA256:<root> \
+  --ca-emergency user=/media/transfer/user-g3.json \
+  --ca-emergency-fingerprint user=SHA256:<read aloud>
+```
+
+With the role's next key, `--ca-emergency user` alone, without the
+fingerprint flag. With a file, `--ca-emergency-fingerprint` is
+mandatory: `root sign` compares it with the prepare file's key before
+anything is written or signed and refuses a different one with
+`ca_emergency_fingerprint_mismatch`; then stop, the file on the medium is
+not the key that was prepared. A role takes one CA change per successor,
+so `--ca-emergency` refuses `--ca-next`, `--ca-retire` or `--ca-switch`
+for the same role.
+
+Run it first without `--confirm` and read the whole output. Check, and
+answer no to the prompt if anything differs:
+
+- **The CA-change section** comes right after `Successor of trust bundle`,
+  `Previous root keys` and `signatures needed:`. For the role it holds the
+  compromised key's line, `CA user gen 2 SHA256:...: active -> retired; EMERGENCY: retired without a drain`
+  (for a draining key, `draining -> retired; EMERGENCY: retired before its trusted until`
+  and its time), and the new key's line: `none -> active` with the
+  fingerprint the second person wrote down, or `next -> active` for the
+  next key. Any other entry of the role reads `-> retired`. No line for
+  another role unless you meant to change it.
+- **The root set.** `Root set: unchanged`. The `Root keys (threshold` line
+  of the summary lists the roots of the bundle in force at the agreed
+  threshold.
+- **The policy block**: `Policy in force:` names the policy version and
+  SHA-256 you pinned with `--prev-sha256`, and the next line reads
+  `Successor policy: unchanged, every field carried over`, with no
+  `WARNING: this successor changes` line.
+- **The PoP and WebAuthn lines** read as in force: `pop hosts=` or
+  `pop: none (`, and `webauthn rp_id ` with the origins in force.
+
+A confirmation given with `--confirm` skips this read point, so the first
+run of a ceremony never carries `--confirm`. The checks describe the
+output of this tool version; if `root sign` prints something these checks
+do not name, do not apply there: stop and answer no. Then verify the
+signed successor with `keyroster trust verify --prev` as after
+ceremony 1; it prints the same CA-change section.
+
+### Install the emergency successor
+
+Install it as in "Install the successor". The install needs no
+`--previous`, because no key starts draining, and it refuses an active
+entry that is not a stored generation. The signer issues with the new key
+from its next start. The compromised key stays in the backend ("The old
+key in the backend" below).
+
+### What each party sees
+
+| Role | Hosts that apply the successor | Hosts that have not | Clients |
+|---|---|---|---|
+| user | with a prepared key, certificate logins pause for one intermediate step of LoginGraceTime plus 30 s (150 s with the default LoginGraceTime of 120); with the next key, no pause; then only the new key's certificates log in | trust the old key until they apply the successor or a KRL that revokes it | `keyroster login` gets a certificate of the new key |
+| machine | as user, for machine certificates; on a host with probe self-tests on, the pause can be longer, because the host's probe certificates are signed by the machine CA and the signer gives a host a new probe certificate at most once per min(1 hour, a third of its lifetime), so about an hour plus the self-test's back-off (UNVERIFIED: the e2e test runs with probe self-tests off) | as user | `keyroster machine renew` gets a certificate of the new key |
+| host | the agent finds its host certificate signed by a key the bundle no longer trusts and asks for a new one on its next run; the signer issues a certificate of the new host CA at once, even inside the window of the host's latest certificate (a host key gets at most one extra certificate per change of the host CA key), and the host serves it from then on (UNVERIFIED end to end: the signer and audit verify run this in unit tests, no agent host does) | keep serving their old host certificate | a client trusts the new host CA only after its next `keyroster login` or an admin's `keyroster known-hosts sync` as that account, with no time bound, and refuses a host with the new certificate until then; a client that has not logged in or synced also keeps trusting the compromised host CA until then, so whoever holds the old key can still present a host certificate to that client; `keyroster machine renew` of an automation account adds the new line only when the new key was the next key, so after a prepared key such an account needs an admin's sync as that account (UNVERIFIED: reasoned from the code, not run) |
+
+Hosts that apply the successor stop trusting the old key; nothing more is
+claimed. The ops and log keys live in the same signer backend and are not
+replaced by this procedure.
+
+### Revoke the old key by key
+
+Once the successor is installed, one admin revokes the retired key, so
+that its certificates are refused also where the successor has not
+arrived (per role below):
+
+```
+keyroster revoke key old-user-ca.pub --reason "user CA generation 2 compromised"
+```
+
+`old-user-ca.pub` holds the key's line: the `key` value of its CA entry
+in the previous bundle (`/media/transfer/prev/bundle.json`), whose
+fingerprint the summary's `CA keys` list shows. The command exits 0 only when the verified KRL lists
+the key, and says `This is the user CA key of generation 2, retired in trust bundle v<N>: ...`.
+An active or next CA key and the ops, log and root keys are refused
+(`key_is_ca_of_this_installation`). A draining key can be revoked the
+same way without an emergency successor, which cuts its certificates off
+before its trusted until; the entry stays draining until its trusted
+until. The entry takes one of the KRL's 1000
+explicit-key slots for good, and one admin suffices whatever the
+policy's admin quorum. An audit binary older than this version refuses
+an export that holds such a revocation. The other direction: an audit
+binary of this version refuses a log that a signer before this version
+wrote when it holds a key revocation of a prepared CA key that no bundle
+named retired or draining (`key_is_ca_of_this_installation`), or a
+prepare of a key the KRL already revoked by key (`rotation_key_revoked`).
+The refusal names the entry, and audit verify stops there: no later
+entry of that log is verified by this version, and the log cannot be
+changed. An entry whose leaf time is before the signer's upgrade to this
+version fits the older rule; that alone does not show that the log is
+unaltered. Record the entry number with the export. Never install that
+prepared key: every host that applies the KRL refuses its certificates.
+Prepare another. UNVERIFIED: no test runs a signer before this version
+and then this audit binary over its log.
+
+For the user and machine CA the entry makes sshd refuse the key's
+certificates on each host that applies the KRL; for the host CA it
+reaches clients, whose RevokedHostKeys file holds the KRL, and not sshd
+on the hosts, and a host that kept the old bundle sees its own
+certificate as revoked and asks for one it cannot accept until it
+applies the successor. Only the user CA case runs in a test; the machine
+and host cases are UNVERIFIED.
+
+After a draining machine CA key is revoked by key, run
+`keyroster machine renew` without `--if-due` on each automation host:
+with `--if-due` it keeps a certificate of a draining key until it is
+due, because it never reads the KRL (UNVERIFIED: reasoned from the code,
+not run).
+
+### Older agents
+
+An agent older than this version refuses an emergency successor and keeps
+its last accepted bundle; after 2 hours `keyroster-agent check` and its
+heartbeat report `bundle_behind` with reason `not_accepted`. It still
+applies the KRL under the ops key of the bundle it holds, so the
+revocation by key reaches it (UNVERIFIED for an older build). Upgrade the
+signer and the server first, then every agent together with its fetcher,
+then the CLIs, before an emergency if you can.
+
+### The old key in the backend
+
+`ca-rotate retire-key` removes only draining keys, never a retired one.
+Until a command for it exists (03-13d), remove the retired key by hand,
+with the signer stopped, and record it in the transcript: for the software
+backend delete its file as the signer's user (`software/user.age` for
+generation 1, `software/user-g<N>.age` for a later one, in the state
+directory); for the agent backend remove it from the ssh-agent with
+`ssh-add -d`; for the tpm backend delete `tpm/user.tpmkey` and
+`tpm/user.auth` (generation 1) or `tpm/user-g<N>.tpmkey` and
+`tpm/user-g<N>.auth`, which removes the wrapped key and destroys nothing
+inside the TPM; with the piv backend the key stays in its slot, which
+the bundle in force no longer trusts. The generation row stays. A signer
+start that does not open the retired key, the software backend's file
+check reporting the deleted file absent, and a signature with the new key
+run in CI; UNVERIFIED for the real software backend: no test starts it
+after the retired key's file was deleted. The removal is
+UNVERIFIED on the agent, tpm and piv backends and on a real signer host.
+
+### When keyroster revoke refuses krl_too_large
+
+A KRL is at most 4 MiB, and a revocation whose KRL would be larger is
+refused (revoke.md, `krl_too_large`). Replace the role's CA key as above:
+every certificate of the old key is then useless on each host that
+applies the successor, revoked or not. Revoke the old key by key for the
+hosts that have not; that revocation may itself be refused
+`krl_too_large` until serial entries of expired certificates have left
+the KRL, which they do as their certificates expire. UNVERIFIED: no test
+fills the KRL and then replaces the CA.
 
 ## Run in CI
 

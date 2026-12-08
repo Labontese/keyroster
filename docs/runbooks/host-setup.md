@@ -1716,9 +1716,12 @@ real host until 03-16.
   hour early.
 - The signer issues at most one certificate per host key per third of the
   smaller of the cap at the previous issuance and the cap in force
-  (`host_cert_recent`). An admin's change of the entry's principals is the
-  exception, once per key per directory version. A retry, or a request
-  inside that window, gets the existing certificate back.
+  (`host_cert_recent`). An admin's change of the entry's principals is one
+  exception, once per key per directory version. A change of the host CA
+  key is the other: the first request of each host key after the signer
+  signs with another host CA key gets a certificate of the new key at once,
+  once per key per change of the key. A retry, or a request inside that
+  window, gets the existing certificate back.
 - The certificate's names are the entry's principals, typed at approval.
   RSA host keys are skipped and listed under `host_keys_skipped`.
 

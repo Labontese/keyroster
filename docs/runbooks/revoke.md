@@ -198,10 +198,14 @@ key in `authorized_keys` format; a certificate file revokes the
 certificate's key, and the command says so (`Note: ... holds a
 certificate`). An explicit key never leaves the KRL, so at most 1000
 keys, taking at most 1 MiB, can be revoked this way
-([`explicit_key_cap_reached`](#explicit_key_cap_reached)); a key of this
-installation's trust bundle (a CA, ops, log or root key) is refused
-(`key_is_ca_of_this_installation`). The command exits 0 only when the
-verified KRL lists the key.
+([`explicit_key_cap_reached`](#explicit_key_cap_reached)); an active or
+next CA key, the ops, log and root keys of this installation's trust
+bundle, and a CA key prepared on the signer that the bundle does not name
+retired or draining are refused (`key_is_ca_of_this_installation`), while
+a retired or draining CA key can be revoked, which refuses every
+certificate it signed ([ca-rotation.md](ca-rotation.md), "Emergency: a CA
+key is compromised"). The command exits 0 only when the verified KRL
+lists the key.
 
 Expected output (from CI):
 
@@ -215,9 +219,12 @@ sshd refuses the key once its host's keyroster agent applies this KRL. As a host
 What is tested: run in CI e2e (03-03b) (`TestRevokeKeyEndToEnd`: sshd
 refuses the plain key from `authorized_keys` and a certificate for it,
 and accepts another certificate); the certificate-file note and the
-listing check in the CLI tests (`TestRevokeKRLCheck`). Revoking a host
-key that SSH clients then refuse is UNVERIFIED. Every homelab step is
-UNVERIFIED until 03-16.
+listing check in the CLI tests (`TestRevokeKRLCheck`). A retired user CA
+key revoked by key, refused by sshd on a host that kept the old bundle:
+run in CI e2e (`TestEmergencyCARotation`); a draining one: in the
+signer's and audit's unit tests only, UNVERIFIED against sshd. Revoking
+a host key that SSH clients then refuse is UNVERIFIED. Every homelab
+step is UNVERIFIED until 03-16.
 
 ## 4. Revoke a user: `keyroster revoke user`
 
@@ -521,7 +528,7 @@ restore with a pending disable.
 |---|---|---|
 | `the signer has issued no certificate with this serial` (`unknown_serial`) | The serial is not one this signer issued, or it is mistyped. | Check the serial. Revoke the certificate by its key ID (`keyroster revoke key-id`, section 2) or, when this signer did not issue it, by its key (`keyroster revoke key`, section 3). |
 | `the signer has issued no certificate with this key ID under that CA` (`key_id_not_issued`) | The key ID is mistyped, `--ca` names another role, or this signer did not issue it. | Check the key ID and `--ca`; revoke a certificate this signer did not issue by its key (section 3). |
-| `the key is a key of this installation's trust bundle` (`key_is_ca_of_this_installation`) | The key is a CA, ops, log or root key of the bundle in force. An explicit-key entry on a CA key would refuse every certificate it signed. | A compromised CA key is replaced by the emergency CA rotation (03-13); **UNVERIFIED**: that procedure does not exist yet. |
+| `the key is an active or next CA key, or the ops, log or root key` (`key_is_ca_of_this_installation`) | The key is an active or next CA key or the ops, log or root key of the bundle in force, or a prepared CA key that no bundle names retired or draining yet. An explicit-key entry on such a key would refuse every certificate it signed, or will sign once it is active. | Replace a compromised active CA key first ([ca-rotation.md](ca-rotation.md), "Emergency: a CA key is compromised"); once retired, its key can be revoked as a key. |
 | `the KRL holds as many explicit keys as it may` (`explicit_key_cap_reached`) | See [below](#explicit_key_cap_reached). | See below. |
 | `this signer does not revoke this kind of subject` (`subject_kind_unsupported`) | A host or machine subject reached a signer older than this CLI: a signer without host subjects refuses every subject but a user, one without machine certificates refuses machine subjects. | Run the command again after you upgrade the signer (keyroster-signer first, then keyroster-server). |
 | `the signer refuses a subject revocation of a probe. name` (`subject_reserved`) | A subject revocation named a `probe.` subject: probe certificates share the machine CA and are never revoked by subject (`keyroster revoke machine` refuses such a name before sending). | Name a machine of the directory: `probe.` names are reserved for probe certificates. |
@@ -619,11 +626,13 @@ are reasoned from the code: **UNVERIFIED**, in CI and on a real host.
 A KRL is at most 4 MiB, about half a million revoked serials that are not
 adjacent to one another. A revocation whose KRL would be larger is refused
 and rolled back, so the revocation table never holds an entry that no
-published KRL carries. The remedy is an emergency CA replacement (03-13),
-which makes every certificate of the old CA useless at once.
-**UNVERIFIED**: the replacement procedure does not exist yet. The refusal
-and its rollback ran in the signer's unit tests
-(`TestRevokeKRLTooLarge`).
+published KRL carries. The remedy is an emergency CA replacement of the
+role ([ca-rotation.md](ca-rotation.md), "When keyroster revoke refuses
+krl_too_large"), which makes every certificate of the old key useless on
+each host that applies it, followed by a revocation of the old key by key
+for the hosts that have not. **UNVERIFIED**: no test fills the KRL and
+then replaces the CA. The refusal and its rollback ran in the signer's
+unit tests (`TestRevokeKRLTooLarge`).
 
 ### `explicit_key_cap_reached`
 
