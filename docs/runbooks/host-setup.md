@@ -1721,7 +1721,10 @@ real host until 03-16.
   key is the other: the first request of each host key after the signer
   signs with another host CA key gets a certificate of the new key at once,
   once per key per change of the key. A retry, or a request inside that
-  window, gets the existing certificate back.
+  window, gets the existing certificate back. A host key whose latest
+  certificate a revocation recovery carried, rather than the signer
+  issuing it, gets no such exception: after a change of the host CA key
+  it waits out that certificate's window (UNVERIFIED on a real host).
 - The certificate's names are the entry's principals, typed at approval.
   RSA host keys are skipped and listed under `host_keys_skipped`.
 

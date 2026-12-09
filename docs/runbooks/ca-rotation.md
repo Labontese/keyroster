@@ -879,8 +879,9 @@ entry draining.
 
 ## Emergency: a CA key is compromised
 
-Use this when the active key of the user, host or machine CA, or its
-draining key, is known or suspected to be in someone else's hands. One
+Use this when the active key of the user, host or machine CA, with or
+without its draining key, is known or suspected to be in someone else's
+hands. One
 root ceremony replaces the two above: its successor retires the
 compromised key with no drain and makes another key of the role active.
 Every certificate the old key signed, valid ones included, stops working
@@ -890,6 +891,12 @@ by certificate are expected to fail for a while: the no-failed-login
 guarantee of a normal rotation does not hold here. Two waits of a normal
 rotation are skipped on purpose: the drain that ceremony 2 starts ("The
 drain"), and for the host CA the gate of "The host CA" before ceremony 2.
+
+When only a draining key is suspect and the active key is not, do not use
+this procedure: revoke the draining key by key ("Revoke the old key by
+key" below) and keep the active key; that revocation runs in the signer's
+and audit's unit tests only (UNVERIFIED against sshd). A planned or
+precautionary rotation uses the two ceremonies above.
 
 A replacement helps only once the attacker no longer reaches the signer
 host, its backend or the backend's unlock secret (the passphrase, PIN or
@@ -901,7 +908,10 @@ custody.
 already added one and you do not suspect it (it lives in the same signer
 backend as the compromised key, so judge that first), or a key prepared
 now as in "1. Prepare the next key", with a second person reading its
-fingerprint from the signer console. One role per ceremony unless more
+fingerprint from the signer console. A next key that is not made the
+replacement is retired by the successor as well; if you do not trust it,
+revoke it by key too ("Revoke the old key by key"). One role per
+ceremony unless more
 than one key is compromised: a successor that replaces the user and the
 machine CA together leaves the hosts with no user CA key at all for the
 intermediate step.
@@ -950,9 +960,14 @@ answer no to the prompt if anything differs:
   `Previous root keys` and `signatures needed:`. For the role it holds the
   compromised key's line, `CA user gen 2 SHA256:...: active -> retired; EMERGENCY: retired without a drain`
   (for a draining key, `draining -> retired; EMERGENCY: retired before its trusted until`
-  and its time), and the new key's line: `none -> active` with the
+  and its time; the emergency retirement of a draining key is UNVERIFIED
+  end to end: only the unit tests of the CA chain rule, the successor
+  builder and the ceremony output run it), and the new key's line:
+  `none -> active` with the
   fingerprint the second person wrote down, or `next -> active` for the
-  next key. Any other entry of the role reads `-> retired`. No line for
+  next key. Any other entry of the role that was not retired before reads
+  `-> retired`; an entry that was retired before gets no change line and
+  shows as `retired` in the summary's `CA keys` list. No line for
   another role unless you meant to change it.
 - **The root set.** `Root set: unchanged`. The `Root keys (threshold` line
   of the summary lists the roots of the bundle in force at the agreed
@@ -983,9 +998,9 @@ key in the backend" below).
 
 | Role | Hosts that apply the successor | Hosts that have not | Clients |
 |---|---|---|---|
-| user | with a prepared key, certificate logins pause for one intermediate step of LoginGraceTime plus 30 s (150 s with the default LoginGraceTime of 120); with the next key, no pause; then only the new key's certificates log in | trust the old key until they apply the successor or a KRL that revokes it | `keyroster login` gets a certificate of the new key |
-| machine | as user, for machine certificates; on a host with probe self-tests on, the pause can be longer, because the host's probe certificates are signed by the machine CA and the signer gives a host a new probe certificate at most once per min(1 hour, a third of its lifetime), so about an hour plus the self-test's back-off (UNVERIFIED: the e2e test runs with probe self-tests off) | as user | `keyroster machine renew` gets a certificate of the new key |
-| host | the agent finds its host certificate signed by a key the bundle no longer trusts and asks for a new one on its next run; the signer issues a certificate of the new host CA at once, even inside the window of the host's latest certificate (a host key gets at most one extra certificate per change of the host CA key), and the host serves it from then on (UNVERIFIED end to end: the signer and audit verify run this in unit tests, no agent host does) | keep serving their old host certificate | a client trusts the new host CA only after its next `keyroster login` or an admin's `keyroster known-hosts sync` as that account, with no time bound, and refuses a host with the new certificate until then; a client that has not logged in or synced also keeps trusting the compromised host CA until then, so whoever holds the old key can still present a host certificate to that client; `keyroster machine renew` of an automation account adds the new line only when the new key was the next key, so after a prepared key such an account needs an admin's sync as that account (UNVERIFIED: reasoned from the code, not run) |
+| user | with a prepared key, certificate logins pause for one intermediate step of LoginGraceTime plus 30 s (150 s with the default LoginGraceTime of 120); with the next key, no pause; then only the new key's certificates log in | trust the old key, and a next key that the successor retired, until they apply the successor or a KRL that revokes that key | `keyroster login` gets a certificate of the new key |
+| machine | as user, for machine certificates; on a host with probe self-tests on, the pause can be longer, because the host's probe certificates are signed by the machine CA and the signer gives a host a new probe certificate at most once per min(1 hour, a third of its lifetime), so about an hour plus the self-test's back-off (UNVERIFIED: the e2e test runs with probe self-tests off). UNVERIFIED end to end: no test replaces a machine CA end to end; the e2e test replaces a user CA | as user | `keyroster machine renew` gets a certificate of the new key |
+| host | the agent finds its host certificate signed by a key the bundle no longer trusts and asks for a new one on its next run; the signer issues a certificate of the new host CA at once, even inside the window of the host's latest certificate (a host key gets at most one extra certificate per change of the host CA key; a host key whose latest certificate a revocation recovery carried gets none and waits out that certificate's window, UNVERIFIED on a real host), and the host serves it from then on (UNVERIFIED end to end: the signer and audit verify run this in unit tests, no agent host does) | keep serving their old host certificate | a client trusts the new host CA only after its next `keyroster login` or an admin's `keyroster known-hosts sync` as that account, with no time bound, and refuses a host with the new certificate until then; a client that has not logged in or synced also keeps trusting the compromised host CA until then, so whoever holds the old key can still present a host certificate to that client; `keyroster machine renew` of an automation account adds the new line only when the new key was the next key, so after a prepared key such an account needs an admin's sync as that account (UNVERIFIED: reasoned from the code, not run) |
 
 Hosts that apply the successor stop trusting the old key; nothing more is
 claimed. The ops and log keys live in the same signer backend and are not
@@ -993,9 +1008,12 @@ replaced by this procedure.
 
 ### Revoke the old key by key
 
-Once the successor is installed, one admin revokes the retired key, so
-that its certificates are refused also where the successor has not
-arrived (per role below):
+Once the successor is installed, one admin revokes by key every key this
+successor retired that you do not trust, one `keyroster revoke key`
+each: the compromised key, and a next key that was not made the
+replacement. Their certificates are then refused also where the
+successor has not arrived (per role below). Each of them takes its own
+explicit-key slot of the KRL for good:
 
 ```
 keyroster revoke key old-user-ca.pub --reason "user CA generation 2 compromised"
@@ -1009,7 +1027,8 @@ An active or next CA key and the ops, log and root keys are refused
 (`key_is_ca_of_this_installation`). A draining key can be revoked the
 same way without an emergency successor, which cuts its certificates off
 before its trusted until; the entry stays draining until its trusted
-until. The entry takes one of the KRL's 1000
+until (UNVERIFIED against sshd: the signer's and audit's unit tests
+only). The entry takes one of the KRL's 1000
 explicit-key slots for good, and one admin suffices whatever the
 policy's admin quorum. An audit binary older than this version refuses
 an export that holds such a revocation. The other direction: an audit
@@ -1031,8 +1050,9 @@ certificates on each host that applies the KRL; for the host CA it
 reaches clients, whose RevokedHostKeys file holds the KRL, and not sshd
 on the hosts, and a host that kept the old bundle sees its own
 certificate as revoked and asks for one it cannot accept until it
-applies the successor. Only the user CA case runs in a test; the machine
-and host cases are UNVERIFIED.
+applies the successor. Only the revocation of a retired user CA key runs
+in a test (`TestEmergencyCARotation`, in the `e2e-keyrotation` job); a
+draining key and the machine and host cases are UNVERIFIED.
 
 After a draining machine CA key is revoked by key, run
 `keyroster machine renew` without `--if-due` on each automation host:
@@ -1046,15 +1066,23 @@ An agent older than this version refuses an emergency successor and keeps
 its last accepted bundle; after 2 hours `keyroster-agent check` and its
 heartbeat report `bundle_behind` with reason `not_accepted`. It still
 applies the KRL under the ops key of the bundle it holds, so the
-revocation by key reaches it (UNVERIFIED for an older build). Upgrade the
+revocation by key reaches it (UNVERIFIED for an older build). For the
+user and machine CA, once the old key is revoked by key, a host that has
+not applied the successor (its agent is older, or it is behind on its
+last bundle) and does not trust the new key accepts no certificate of
+the role: the KRL refuses the old key's certificates. It accepts the new
+key's once its agent, upgraded if it is older, applies the successor
+(UNVERIFIED for an older build). Upgrade the
 signer and the server first, then every agent together with its fetcher,
 then the CLIs, before an emergency if you can.
 
 ### The old key in the backend
 
 `ca-rotate retire-key` removes only draining keys, never a retired one.
-Until a command for it exists (03-13d), remove the retired key by hand,
-with the signer stopped, and record it in the transcript: for the software
+Until a command for it exists (03-13d), remove by hand each key the
+emergency retired that you do not trust (the compromised key, and a next
+key that was not made the replacement), with the signer stopped, and
+record it in the transcript: for the software
 backend delete its file as the signer's user (`software/user.age` for
 generation 1, `software/user-g<N>.age` for a later one, in the state
 directory); for the agent backend remove it from the ssh-agent with
@@ -1103,6 +1131,14 @@ real hosts of a fleet, the machine CA, the host drain's end on a real
 host and client (unit-tested only), every physical TPM, the homelab
 vTPM signer, every YubiKey, and every homelab signer; a real client run
 is 03-16's.
+
+`TestEmergencyCARotation` (the `e2e-keyrotation` job, OpenSSH 9.5p1 and
+10.5p1) replaces a compromised user CA key with a fresh key and with the
+next key, refuses the old key's certificates after one intermediate step
+in which neither user CA key is trusted, and revokes the retired key by
+key, which a host that kept the old bundle then refuses. UNVERIFIED: the
+emergency for the machine and host CA, a draining key revoked by key
+against sshd, and an older agent build.
 
 CI runs the TPM path on swtpm over a Unix socket (custody `vtpm`) and the
 PIV path on an in-memory fake card. Real hardware is not exercised. In
