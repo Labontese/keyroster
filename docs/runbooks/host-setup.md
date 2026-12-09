@@ -1723,8 +1723,11 @@ real host until 03-16.
   once per key per change of the key. A retry, or a request inside that
   window, gets the existing certificate back. A host key whose latest
   certificate a revocation recovery carried, rather than the signer
-  issuing it, gets no such exception: after a change of the host CA key
-  it waits out that certificate's window (UNVERIFIED on a real host).
+  issuing it, gets that exception only once the bundle in force no longer
+  trusts the key that signed it (retired, absent, or draining past its
+  end), since a host agent refuses such a certificate; while that key is
+  trusted, a request inside that certificate's window gets it back
+  (UNVERIFIED on a real host).
 - The certificate's names are the entry's principals, typed at approval.
   RSA host keys are skipped and listed under `host_keys_skipped`.
 
@@ -1794,6 +1797,11 @@ hold.
 
 - While the server or the fetcher withholds every answer.
 - While a `cert_revoked` hold stands.
+- While a request gets back a certificate that a revocation recovery
+  carried, signed by a draining host CA key that an admin revoked by key:
+  the bundle still trusts that key, so the signer re-delivers the
+  certificate inside its window, and the agent refuses it because the KRL
+  revokes its CA key (UNVERIFIED: reasoned from the code, not run).
 - After a lost first answer, when the server never relays the retry.
 - After an entry rename, when the installed certificate is lost inside the
   window: the re-delivered certificate still names the old entry, so the
