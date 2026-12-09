@@ -295,6 +295,10 @@ func TestEmergencyCARotation(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	// Neither user CA key is in the intermediate's user CA file.
+	if got := keyRotUserCALines(t, hA, gen1, gen2); len(got) != 0 {
+		t.Fatalf("step 4: while current names %s, live user CA lines of host A %q, want none", mid, got)
+	}
 	hA.wantRefused(t, "step 4: c1 while current names the intermediate", c1, login, "127.0.0.2", keyRotFailedLogin(login, "127.0.0.2"))
 	hA.wantRefused(t, "step 4: c2 while current names the intermediate", c2, login, "127.0.0.3", keyRotFailedLogin(login, "127.0.0.3"))
 	code, r, stderr := run.finish(t)
