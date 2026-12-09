@@ -66,6 +66,41 @@ func TestEmergencyRunbook(t *testing.T) {
 			"for the host CA it reaches clients, whose RevokedHostKeys file holds the KRL, and not sshd on the hosts",
 			"REVOKED (exit 1) means the KRL revokes the key by key: stop, and prepare another key",
 			"a host key gets at most one extra certificate per change of the host CA key",
+			// P32 to P51: who revokes what after an emergency, when not to
+			// use it, and every UNVERIFIED label of the section.
+			"When only a draining key is suspect and the active key is not, do not use this procedure",
+			"and keep the active key; that revocation runs in the signer's and audit's unit tests only (UNVERIFIED against sshd)",
+			"A planned or precautionary rotation uses the two ceremonies above",
+			"A next key that is not made the replacement is retired by the successor as well; if you do not trust it, revoke it by key too",
+			"the emergency retirement of a draining key is UNVERIFIED end to end",
+			"an entry that was retired before gets no change line and shows as retired in the summary's CA keys list",
+			"UNVERIFIED end to end: no test replaces a machine CA end to end",
+			"trust the old key, and a next key that the successor retired, until they apply the successor or a KRL that revokes that key",
+			"a host key whose latest certificate a revocation recovery carried gets none and waits out that certificate's window, UNVERIFIED on a real host",
+			"one admin revokes by key every key this successor retired that you do not trust, one keyroster revoke key each: the compromised key, and a next key that was not made the replacement",
+			"Each of them takes its own explicit-key slot of the KRL for good",
+			"the entry stays draining until its trusted until (UNVERIFIED against sshd: the signer's and audit's unit tests only)",
+			"Only the revocation of a retired user CA key runs in a test (TestEmergencyCARotation, in the e2e-keyrotation job); a draining key and the machine and host cases are UNVERIFIED",
+			"so the revocation by key reaches it (UNVERIFIED for an older build)",
+			"does not trust the new key accepts no certificate of the role",
+			"upgraded if it is older, applies the successor (UNVERIFIED for an older build)",
+			"remove by hand each key the emergency retired that you do not trust (the compromised key, and a next key that was not made the replacement)",
+			"The host's KRL is the one it last applied. UNVERIFIED: no test runs this check",
+			"(UNVERIFIED end to end: the signer and audit verify run this in unit tests, no agent host does)",
+			"such an account needs an admin's sync as that account (UNVERIFIED: reasoned from the code, not run)",
+			// P55 to P59: the section's first sentence and its last four labels.
+			"Use this when the active key of the user, host or machine CA, with or without its draining key, is known or suspected to be in someone else's hands",
+			"UNVERIFIED: no test runs a signer before this version and then this audit binary over its log",
+			"because it never reads the KRL (UNVERIFIED: reasoned from the code, not run)",
+			"UNVERIFIED for the real software backend: no test starts it after the retired key's file was deleted",
+			"UNVERIFIED: no test fills the KRL and then replaces the CA",
+		)
+	})
+	t.Run("run_in_ci", func(t *testing.T) {
+		w := window(t, "ca-rotation.md", &signingSection{id: "run_in_ci", file: "ca-rotation.md", section: "Run in CI"})
+		requirePhrases(t, `ca-rotation.md "Run in CI"`, w,
+			"TestEmergencyCARotation (the e2e-keyrotation job, OpenSSH 9.5p1 and 10.5p1) replaces a compromised user CA key with a fresh key and with the next key", // P52
+			"UNVERIFIED: the emergency for the machine and host CA, a draining key revoked by key against sshd, and an older agent build",                           // P53
 		)
 	})
 	t.Run("revoke_md", func(t *testing.T) {
@@ -109,6 +144,7 @@ func TestEmergencyRunbook(t *testing.T) {
 		w := window(t, "host-setup.md", &signingSection{id: "host_certificates", file: "host-setup.md", section: "Host certificates"})
 		requirePhrases(t, `host-setup.md "Host certificates"`, w,
 			"A change of the host CA key is the other", // P30
+			"A host key whose latest certificate a revocation recovery carried, rather than the signer issuing it, gets no such exception: after a change of the host CA key it waits out that certificate's window (UNVERIFIED on a real host)", // P54
 		)
 	})
 	t.Run("signer_install_key_revoked", func(t *testing.T) {
