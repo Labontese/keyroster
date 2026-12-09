@@ -9,9 +9,9 @@ provides: [checkRoleEmergency in the CA chain rule, trust.CAEmergency and BuildS
 affects: [03-13b, 03-13c, 03-13d, 03-14, 03-15, 03-16]
 requirements-completed: []
 actuals:
-  tokens: 165734    # chars/4 over the realized diff against BASE with this record
-  tasks: 8         # Tasks 1, 2, 3, 3b, 3c, 4 and 5, and Task 6 up to the PR, its CI on P6's head and this record; Task 7 is the owner's merge
-  commits: 13      # git rev-list --count cf6907c..HEAD with this record: R2, G2, R3, G3, R3b, G3b, R3c, G3c, C4, R5, W5, P6 and this record
+  tokens: 176855    # chars/4 over the realized diff against BASE with this record
+  tasks: 9         # Tasks 1, 2, 3, 3b, 3c, 4 and 5, Task 6 up to the PR, its CI on P6's head and its record, and the second round on the open PR; Task 7 is the owner's merge
+  commits: 22      # git rev-list --count cf6907c..HEAD with this record: R2, G2, R3, G3, R3b, G3b, R3c, G3c, C4, R5, W5, P6, the first record, RA, GA, RB, GB, TC, TE, RD, WD and this record
 plan_head_before: cf6907c6f33fb2dd7644264913e8153f29b20d17
 ---
 
@@ -30,7 +30,10 @@ retired line `EMERGENCY`. One admin can then revoke a retired or draining CA key
 log and root keys, and a prepared CA key the bundle does not name retired or draining stay
 refused, and `ca-rotate prepare` refuses a key the KRL already revokes by key
 (`rotation_key_revoked`). After a change of the host CA key a host gets a certificate of the
-new key at once (`cert.HostCertRecent`), in the signer and audit, with the agent unchanged.
+new key at once (`cert.HostCertRecent`), in the signer and audit, with the agent unchanged,
+unless a revocation recovery carried its latest certificate; and audit verify requires a
+recorded generation for every active CA entry above generation 1 (both from the second round
+on the open PR, below).
 TestEmergencyCARotation runs in a new `e2e-keyrotation` lane on OpenSSH 9.5p1 and 10.5p1,
 and ca-rotation.md gains the section "Emergency: a CA key is compromised", with the other
 runbooks' hand-offs, the new text pinned by tests. The plan's text, the early texts of 03-13b,
@@ -84,7 +87,7 @@ The long lines of the plan were read whole from a copy folded at 1400 characters
 lines of Python that read the file in binary mode (the same result as `sed -n '<N>p' | fold -w
 1400`); every command was run from its extracted bytes, never retyped.
 
-test-time base: keyroster=332.760 signer=507.593 audit=99.004 at=1796704570
+test-time base: keyroster=327.025 signer=472.066 audit=105.950 at=1796792945
 
 (Re-measured in Task 6's session, because session 1's base, keyroster=368.404 signer=490.677
 audit=96.007 at=1796620272, was more than 24 hours old: the same command on origin/main
@@ -915,9 +918,28 @@ TestCARotationNoFailedLogin 470.98 s and 470.57 s, TestHostCARotation 137.78 s a
 ### This commit
 
 Staged by path: .planning/ROADMAP.md, .planning/STATE.md, the three later plans and this
-SUMMARY. `git diff --cached` of each was read in full, one file at a time, after the last edit
-(this SUMMARY, a new file, whole); the staged-lines scan exited 0 before the commit. Its subject
-is `docs(03-13): complete emergency-ca-replacement plan`.
+SUMMARY. `git diff --cached` of each file but this SUMMARY was read in full, one file at a time,
+after the last edit. This SUMMARY, a new file, was read whole from its staged diff before its
+two last small edits; after them only the difference between the staged diff before and after
+those edits was read, not the whole staged diff again (deviation 15). The staged-lines scan
+exited 0 before the commit. Its subject is `docs(03-13): complete emergency-ca-replacement
+plan`.
+
+### CI on this commit's head (7d5fff2)
+
+The pull_request runs for head 7d5fff27b0168cfd89aa776c5224282a7b6c9685, this commit: CI
+47996817146, E2E 47996817029, E2E TPM 47996817092, PIV 47996816984, E2E distro 47996816994,
+E2E PKCS#11 47996816980, Systemd 47996817100, CodeQL 47996816998, Workflow lint 47996817144, PR
+title 47996817017. All 33 checks GitHub lists for the PR passed.
+
+| | 9.5p1 | 10.5p1 |
+|---|---|---|
+| `go test` (e2e-keyrotation) | 93.328 s | 94.181 s |
+| PASS line | `--- PASS: TestEmergencyCARotation (69.48s)` | `--- PASS: TestEmergencyCARotation (69.14s)` |
+| step 4 (intermediate 3), key_rotation_test.go:300 | `waited_ms=33002` | `waited_ms=33003` |
+| step 8, the next key, :368 | `waited_ms=33002`, intermediate 0 | `waited_ms=33003`, intermediate 0 |
+| step 8, the promotion, :392 | `waited_ms=0`, intermediate 0, no reload | `waited_ms=0`, intermediate 0, no reload |
+| `keyRotLine` (:436) | once | once |
 
 ### Verify commands of Task 6
 
@@ -930,6 +952,215 @@ is `docs(03-13): complete emergency-ca-replacement plan`.
   (ROADMAP, STATE, waves and the file counts), the fourth (files, plan bytes, mutant and threat
   rows) and the seventh to eleventh after its push; their results cannot be named in the commit
   they are about.
+
+## The second round on the open PR (session 5)
+
+What changed, by the owner's decisions of 2026-12-09:
+
+- audit verify requires a recorded generation for every active CA entry above generation 1,
+  with or without a `ca_init` entry in the log (`checkLoggedGenerations`,
+  internal/audit/verify.go). Before, an active entry was checked only once a `ca_init` entry
+  naming its role had been seen, so a log without one verified an emergency successor that made
+  an unrecorded key active, a key revoked by key included. Its one caller is `installAt` (the
+  genesis install and every `bundle_install`). An ordinary promotion needs nothing new: its next
+  entry already had to be a recorded generation. The signer writes a `ca_init` entry at its
+  genesis and a `ca_generation` entry for every key it prepares, and installs no active entry
+  that is not a stored generation, so no log it writes changes verdict. An installation whose
+  log has no `ca_init` entry and that rotated a CA key without a generation record now fails
+  audit verify; no test from before this plan fails on it, and no release exists. Four fixtures
+  of this plan installed an active generation-2 entry without its record and now log its
+  `ca_generation` entry, as a signer's log does: `hostCAChange` (TestVerifyHostIssue's two
+  `host_ca_change_` leaves) and TestVerifyEmergency's `retired_ca_key_machine_refused` and
+  `retired_ca_key_probe_refused`.
+- `cert.HostPrev` gains `Carried`, true when a `revocation_recovery` carried the latest
+  certificate and false when a `host_issue` leaf issued it; the signer's host index and audit's
+  `hostsInForce` set it on their recovery paths. `cert.HostCertRecent` lifts the window on a
+  change of the signing key only for a latest certificate the signer issued: a carried one may
+  be signed by any CA key of its role in the bundle, retired ones too, so its key says nothing
+  about a change of the key that signs. A host whose latest certificate a recovery carried
+  waits out that certificate's window after a change of the host CA key instead of getting a
+  certificate of the new key at once. The `cert_revoked` and principals arms are unchanged. The
+  zero value of `Carried` keeps the earlier behaviour, so no earlier leaf changed.
+- TestCATransitions gains two rows that change only the custody of the promoted next entry and
+  of a next entry the emergency retires; both are refused, which pins that the emergency branch
+  of the chain rule compares whole entries (internal/trust/castate.go, `cur != want` and
+  `after[j] != want`).
+- TestEmergencyCARotation's step 4 asserts, while `current` names the intermediate generation,
+  that host A's live `user_ca_keys` holds a line of neither user CA key; it adds no wait. The
+  e2e-keyrotation lanes are its only run.
+- ca-rotation.md "Emergency: a CA key is compromised": when not to use it (a suspect draining
+  key alone is revoked by key; a planned rotation uses the two ceremonies); every key the
+  successor retired that is not trusted (the compromised key, and a next key that was not made
+  the replacement) is revoked by key, one `keyroster revoke key` each, each taking its own
+  explicit-key slot, and removed from the backend the same way; an entry retired before gets no
+  change line and shows as `retired` in the `CA keys` list (root sign skips an unchanged entry
+  in its CA-change lines and lists every entry with its state); a host that has not applied the
+  successor and does not trust the new key accepts no certificate of the role once the old key
+  is revoked by key; the labels of a draining key revoked by key, the emergency retirement of a
+  draining key, the machine CA end to end and the carried host certificate; what
+  `TestEmergencyCARotation` runs, also under "Run in CI". host-setup.md: the carried host
+  certificate's window. ca-rotation.md's first sentence of the section now names the active key,
+  with or without its draining key, as the reason to use it. 28 new phrases are pinned (P32 to
+  P59, 59 in all), eight of them on UNVERIFIED labels the text already had (P45, P49 to P51,
+  P56 to P59), so that every UNVERIFIED label of the section is pinned.
+
+### Commits
+
+| Step | SHA | Subject |
+|---|---|---|
+| RA | 6d1e0b6379e12a9d0d8a4734c6ae0d2d492e22d4 | `test(03-13): pin a recorded generation for an active CA entry above generation 1` |
+| GA | 68be3e10be40e0ed1eb075f14a572715256cca2f | `fix(audit): require a recorded generation for every active CA entry above generation 1` |
+| RB | b6ffd8d571fbb726baff67e98cb5421e0081bdb6 | `test(03-13): pin the host window for a host certificate a recovery carried` |
+| GB | 13a5d347b9098dd0bc00045fdbfe7a2789183e60 | `fix(cert): keep the host window for a host certificate a recovery carried` |
+| TC | f2094241ab01e623731d34c74bac7d39cc99f7a2 | `test(trust): pin the whole-entry comparison of the emergency branch` |
+| TE | 093b03198ffde22eb7f97537d2f880c652dad9d5 | `test(e2e): check that the intermediate user CA file holds neither user CA key` |
+| RD | 661fe576e8a09913420f58f5793ee870f2c36c15 | `test(03-13): pin who revokes what after an emergency and the section's UNVERIFIED labels` |
+| WD | 301e5ecec24966c4e450f51c301b4556bf1649df | `docs(runbooks): revoke every untrusted key an emergency retired, and label what runs` |
+
+Every commit is signed, authored as Daniel Gustafsson and committed by keyroster-bot, staged by
+path; `git diff --cached` of each staged file was read whole, one file at a time, after the last
+edit, and the staged-lines scan exited 0 before each commit. TC and TE have no RED: TC's rows
+test code the plan already has and pass at once (their proof is M631 and M632); TE's assertion
+runs only in the e2e-keyrotation lanes.
+
+### Runs
+
+- RA's RED, `go test -count=1 -timeout 15m -v ./internal/audit/`: exit 1; exactly
+  TestVerifyEmergency/`fresh_unlogged_no_ca_init_refused` and
+  TestVerifyEmergency/`revoked_key_made_active_no_ca_init_refused` failed (`Verify accepted the
+  log, want a refusal holding ...`); every other leaf passed, `no_ca_init_generation_one_verifies`
+  and `revoked_key_made_active_refused` among them (10.540 s).
+- GA: internal/audit `ok` (10.714 s); internal/signer `ok` (137.332 s).
+- RB declares `Carried` on `cert.HostPrev`, unread. Its RED over internal/cert, internal/audit and
+  internal/signer: exactly TestHostCertRecent/`carried_prev_keeps_window`,
+  TestVerifyHostIssue/`carried_retired_key_cert_keeps_window_fails` and
+  TestEmergencyHostCert/`carried_retired_key_cert_redelivered` failed; every other test passed.
+- GB: `go vet ./...` exit 0; internal/cert `ok` (6.245 s), internal/audit `ok` (12.007 s),
+  internal/signer `ok` (126.184 s), whose tests run audit verify over the signer's logs.
+- TC: internal/trust `ok` (0.423 s).
+- TE: gofmt clean, `go vet -tags "e2e e2ekeyrotation" ./test/e2e/` exit 0, golangci-lint with
+  those tags and `--new-from-rev=origin/main` `0 issues.`; its run is the CI below.
+- RD's RED, `-run "^TestEmergencyRunbook$"`: exactly `ca_rotation_emergency` (17 `lacks` lines),
+  `run_in_ci` (2) and `host_setup_window` (1) failed; P45, P49 to P51 and P56 to P59, on text the
+  section already had, passed.
+- WD: the runbook tests `ok` (8.910 s); cmd/keyroster `ok` (60.346 s).
+
+### Mutants M620 to M660
+
+Under the mutant rule (plan line 175): each one replacement whose original occurred exactly once
+in its file, the unmutated command passing first, `go vet` of the mutated package exit 0, the
+named `--- FAIL:` lines with the failing assertion's message and no build, setup or SKIP line,
+the file restored with `git checkout --`, its sha256 equal before and after, and
+`git status --short -- cmd internal test docs .github` empty after each. M620 to M623 ran with
+`-run "^TestVerifyEmergency$" ./internal/audit/`, M624 with `-run "^TestHostCertRecent$"
+./internal/cert/`, M625 to M627 with `-run "^TestEmergencyHostCert$" ./internal/signer/`, M628
+to M630 with `-run "^TestVerifyHostIssue$" ./internal/audit/`, M631 and M632 with
+`-run "^TestCATransitions$" ./internal/trust/`, and M633 to M660 with
+`-run "^TestEmergencyRunbook$" ./cmd/keyroster/`, each document mutant with exactly one `lacks`
+line, its own pin; every command with `-timeout 5m`. TE's assertion has no mutant: no local run
+of the e2e test is part of this round.
+
+| Mutant | File | Replacement | Killed by |
+|---|---|---|---|
+| M620 | verify.go | `(ca.Generation > 1 \|\| r.initSeen && r.initRoles[ca.Role])` becomes `(r.initSeen && r.initRoles[ca.Role])` | TestVerifyEmergency/`revoked_key_made_active_no_ca_init_refused`, `fresh_unlogged_no_ca_init_refused` |
+| M621 | verify.go | `(ca.Generation > 1 \|\| r.initSeen` becomes `(ca.Generation > 2 \|\| r.initSeen` | TestVerifyEmergency/`fresh_unlogged_no_ca_init_refused`, `revoked_key_made_active_no_ca_init_refused` |
+| M622 | verify.go | `(ca.Generation > 1 \|\| r.initSeen` becomes `(ca.Generation >= 1 \|\| r.initSeen` | TestVerifyEmergency/`no_ca_init_generation_one_verifies`, `fresh_unlogged_no_ca_init_refused`, `revoked_key_made_active_no_ca_init_refused`, `revoke_draining_ca_key_verifies`, `retired_ca_key_machine_refused`, `retired_ca_key_probe_refused` |
+| M623 | verify.go | `case ca.State == "active" && (ca.Generation > 1` becomes `case false && ca.State == "active" && (ca.Generation > 1` | TestVerifyEmergency/`revoked_key_made_active_refused`, `fresh_unlogged_refused`, `fresh_unlogged_no_ca_init_refused`, `revoked_key_made_active_no_ca_init_refused` |
+| M624 | hostrecent.go | `if !prev.Carried && prev.Cert.SignatureKey != nil` becomes `if prev.Cert.SignatureKey != nil` | TestHostCertRecent/`carried_prev_keeps_window` |
+| M625 | hostindex.go | `issuedUnderDir: kid.Directory, carried: true})` becomes `issuedUnderDir: kid.Directory, carried: false})` | TestEmergencyHostCert/`carried_retired_key_cert_redelivered` |
+| M626 | hostindex.go | `Carried: h.carried}` becomes `Carried: !h.carried}` | TestEmergencyHostCert/`carried_retired_key_cert_redelivered`, `new_key_issues_inside_old_window`, `second_inside_new_window_redelivered` |
+| M627 | hostindex.go | `reqSHA256: sha256.Sum256(b.Request)})` becomes `reqSHA256: sha256.Sum256(b.Request), carried: true})` | TestEmergencyHostCert/`new_key_issues_inside_old_window`, `second_inside_new_window_redelivered`, `carried_retired_key_cert_redelivered` |
+| M628 | hostissue.go | `h.record(c, life, kid.Directory, true)` becomes `h.record(c, life, kid.Directory, false)` | TestVerifyHostIssue/`carried_retired_key_cert_keeps_window_fails` |
+| M629 | hostissue.go | `hosts.record(c, body.CapSeconds, body.DirectoryVersion, false)` becomes `hosts.record(c, body.CapSeconds, body.DirectoryVersion, true)` | TestVerifyHostIssue/`host_ca_change_issues_at_once_passes`, `host_ca_change_second_inside_new_window_fails`, `carried_retired_key_cert_keeps_window_fails` |
+| M630 | hostissue.go | `Carried: l.carried}` becomes `Carried: !l.carried}` | TestVerifyHostIssue/`carried_retired_key_cert_keeps_window_fails`, `host_ca_change_issues_at_once_passes`, `host_ca_change_second_inside_new_window_fails` |
+| M631 | castate.go | `if old.State != "next" \|\| cur != want {` becomes `if old.State != "next" \|\| cur.Key != want.Key \|\| cur.State != want.State {` | TestCATransitions/`emergency_next_changes_custody_refused` |
+| M632 | castate.go | `if j < 0 \|\| after[j] != want {` becomes `if j < 0 \|\| after[j].State != want.State \|\| after[j].Key != want.Key \|\| after[j].TrustedUntil != want.TrustedUntil {` | TestCATransitions/`emergency_retires_next_changes_custody_refused` |
+| M633 | ca-rotation.md, P32 | `When only a draining key is suspect` becomes `When only a draining key is doubted` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M634 | ca-rotation.md, P33 | `unit tests only (UNVERIFIED against sshd). A planned` becomes `unit tests only. A planned` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M635 | ca-rotation.md, P34 | `A planned or\nprecautionary rotation uses` becomes `A planned\nrotation uses` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M636 | ca-rotation.md, P35 | `revoke it by key too (` becomes `revoke it (` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M637 | ca-rotation.md, P36 | `the emergency retirement of a draining key is UNVERIFIED\n  end to end` becomes `the emergency retirement of a draining key is covered\n  end to end` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M638 | ca-rotation.md, P37 | `an entry that was retired before gets no change line` becomes `an entry that was retired before gets a change line` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M639 | ca-rotation.md, P38 | `UNVERIFIED end to end: no test replaces a machine CA end to end; ` becomes `` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M640 | ca-rotation.md, P39 | `trust the old key, and a next key that the successor retired, until` becomes `trust the old key until` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M641 | ca-rotation.md, P40 | `; a host key whose latest certificate a revocation recovery carried gets none and waits out that certificate's window, UNVERIFIED on a real host)` becomes `)` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M642 | ca-rotation.md, P41 | `one admin revokes by key every key this` becomes `one admin revokes by key the key this` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M643 | ca-rotation.md, P42 | `Each of them takes its own` becomes `Each of them takes a` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M644 | ca-rotation.md, P43 | `until (UNVERIFIED against sshd: the signer's and audit's unit tests\nonly). The entry` becomes `until. The entry` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M645 | ca-rotation.md, P44 | `Only the revocation of a retired user CA key runs\nin a test` becomes `Only the user CA case runs\nin a test` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M646 | ca-rotation.md, P45 | `reaches it (UNVERIFIED for an older build). For the` becomes `reaches it. For the` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M647 | ca-rotation.md, P46 | `and does not trust the new key accepts no certificate of` becomes `and does not trust the new key accepts every certificate of` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M648 | ca-rotation.md, P47 | `applies the successor\n(UNVERIFIED for an older build). Upgrade` becomes `applies the successor. Upgrade` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M649 | ca-rotation.md, P48 | `remove by hand each key the` becomes `remove by hand the key the` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M650 | ca-rotation.md, P49 | `it last applied. UNVERIFIED: no test runs this check.` becomes `it last applied.` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M651 | ca-rotation.md, P50 | ` (UNVERIFIED end to end: the signer and audit verify run this in unit tests, no agent host does)` becomes `` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M652 | ca-rotation.md, P51 | `needs an admin's sync as that account (UNVERIFIED: reasoned from the code, not run)` becomes `needs an admin's sync as that account` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M653 | ca-rotation.md, P52 | `10.5p1) replaces a compromised user CA key` becomes `10.5p1) replaces a user CA key` | TestEmergencyRunbook/`run_in_ci` |
+| M654 | ca-rotation.md, P53 | `key, which a host that kept the old bundle then refuses. UNVERIFIED: the` becomes `key, which a host that kept the old bundle then refuses. Also: the` | TestEmergencyRunbook/`run_in_ci` |
+| M655 | host-setup.md, P54 | `gets no such exception` becomes `gets the same exception` | TestEmergencyRunbook/`host_setup_window` |
+| M656 | ca-rotation.md, P55 | `machine CA, with or\nwithout its draining key` becomes `machine CA, or its\ndraining key` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M657 | ca-rotation.md, P56 | `Prepare another. UNVERIFIED: no test runs a signer` becomes `Prepare another. No test runs a signer` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M658 | ca-rotation.md, P57 | `never reads the KRL (UNVERIFIED: reasoned` becomes `never reads the KRL (reasoned` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M659 | ca-rotation.md, P58 | `run in CI; UNVERIFIED for the real software backend:` becomes `run in CI; for the real software backend:` | TestEmergencyRunbook/`ca_rotation_emergency` |
+| M660 | ca-rotation.md, P59 | `expire. UNVERIFIED: no test` becomes `expire. No test` | TestEmergencyRunbook/`ca_rotation_emergency` |
+
+### Gates
+
+- The base, re-measured on origin/main (cf6907c) in a detached worktree outside the repository:
+  the `test-time base:` line above (keyroster 327.025 s, signer 472.066 s, audit 105.950 s).
+- The delta gate (plan line 1106): exit 0; cmd/keyroster 301.017 s (-26.008 s against the base),
+  internal/signer 406.048 s (-66.018 s), internal/audit 106.144 s (+0.194 s).
+- The full gate (plan line 1108): exit 0 in 1050 s; golangci-lint `0 issues.` under linux,
+  windows and darwin and on the `e2e,e2ekeyrotation` pass; capslock, the firewalls and the
+  pinned-actions check clean.
+- The publish scan (plan line 1110) and the authorship check (plan line 1112): exit 0.
+- The files check (plan line 1104), unchanged: exit 1, `the branch's files are not exactly
+  files_modified plus the SUMMARY`, because internal/signer/hostindex.go is not in
+  files_modified (deviation 16). Its copy that also leaves out internal/signer/hostindex.go and
+  changes nothing else: exit 0.
+
+### CI on WD's head
+
+The pull_request runs for head 301e5ecec24966c4e450f51c301b4556bf1649df: CI 48237109697, E2E
+48237109188, E2E TPM 48237108769, PIV 48237108985, E2E distro 48237109185, E2E PKCS#11
+48237108922, Systemd 48237109453, CodeQL 48237109204, Workflow lint 48237109048, PR title
+48237109373.
+The first verify command (plan line 1098) and the second (plan line 1100) exited 0; all 33
+checks GitHub lists for the PR passed.
+
+| | 9.5p1 | 10.5p1 |
+|---|---|---|
+| `go test` (e2e-keyrotation) | 105.575 s | 106.652 s |
+| PASS line | `--- PASS: TestEmergencyCARotation (70.50s)` | `--- PASS: TestEmergencyCARotation (70.07s)` |
+| step 4, `waited_ms` | 33000 | 33003 |
+| step 8, the next key, `waited_ms` | 33002 | 33002 |
+| `go test` (e2e-rotation) | 674.271 s | 677.094 s |
+
+The PR body was replaced through `scripts/gh-as-bot.sh pr edit --body-file`: its host-window
+line and its count of pinned phrases were no longer true, and it did not list the audit rule.
+Read back, it equals the file; the PR text scan (plan line 1116) and the auto-merge check (plan
+line 1118) exited 0.
+
+### Where the code now differs from the plan's text
+
+The plan file is not edited (its bytes and the `plan file sha256:` line above stay); these
+statements of it no longer describe the code:
+
+- T-03-482 (plan line 1310), its last clause: "a log with no `ca_init` entry verifies such an
+  entry, as it does today (`checkLoggedGenerations`, internal/audit/verify.go:296-326)". audit
+  verify now refuses an active entry above generation 1 that the log records no generation for,
+  with or without a `ca_init` entry.
+- The host window (plan lines 75, 289, 504 and 1084, among them G3c's doc bullet "a nil on
+  either side keeps the rule below"): a change of the signing key lifts the window only when the
+  latest certificate was issued by the signer; a latest certificate that a revocation recovery
+  carried keeps its window, and the doc bullet of `cert.HostCertRecent` says so.
+
+### This commit
+
+Staged by path: this SUMMARY. Its `git diff --cached` was read whole after the last edit; the
+staged-lines scan exited 0 before the commit. Its subject is `docs(03-13): record the second
+round on the open PR`. The verify commands of Task 6 on its head run after its push and CI;
+their results cannot be named in the commit they are about (deviation 14).
 
 ## Deviations from Plan
 
@@ -1068,6 +1299,20 @@ is `docs(03-13): complete emergency-ca-replacement plan`.
     pull_request round of P6's head, whose tree outside .planning is the same as this commit's,
     after the first and second verify commands passed on it with P6 as HEAD; the two commands
     are run again on this commit's head after its push.
+15. **This SUMMARY's last staged diff was read in part (the read narrowed; the record corrected
+    in the second round).** The Delivery protocol asks every staged diff to be read in full after
+    the last edit. In the first record's commit, this SUMMARY's staged diff was read whole before
+    its two last small edits; after them only the difference between the staged diff before and
+    after those edits was read. The paragraph under "This commit" of Task 6 said otherwise and
+    now says this. The second round's record commit read its staged diff whole after its last
+    edit.
+16. **internal/signer/hostindex.go changes, outside files_modified (one file more on the branch;
+    the check unchanged).** The owner's decision 2 of 2026-12-09 sets `Carried` where the signer
+    builds its `cert.HostPrev` and where its recovery path sets the latest certificate, both in
+    internal/signer/hostindex.go, which the plan's files_modified (55 files) does not list. The
+    fourth verify command (plan line 1104) therefore fails on that file alone: it was run
+    unchanged and its failure recorded, and a copy that differs only in leaving that one file out
+    of the comparison exited 0. files_modified, its count 55 and the command are unchanged.
 
 ## What stays UNVERIFIED
 
@@ -1075,6 +1320,9 @@ In the words of the plan ("What stays UNVERIFIED"):
 
 - The host and machine roles of an emergency replacement end to end (unit tests of the rule, the builder, the signer and audit only); a client's refresh after a host-CA replacement (03-12g's TestHostCARotation covers the refresh path, not an emergency); an automation account after a host-CA replacement by a prepared key, which `keyroster machine renew` leaves without the new line until an admin's sync (reasoned from 03-12g's step, which adds lines only over names a trusted line already carries, and from the narrowing that runs before it).
 - A host certificate of the new key right after a host-CA change: `cert.HostCertRecent`, the signer (`TestEmergencyHostCert`) and audit (`TestVerifyHostIssue`'s two `host_ca_change_` leaves) run it in unit tests; no agent host asks for it, takes it or serves it in any test, so that a host's sshd presents the new certificate before its next renewal is reasoned, not run.
+- A host key whose latest certificate a revocation recovery carried, after a change of the host CA key: `cert.HostCertRecent`'s `carried_prev_keeps_window`, the signer's `carried_retired_key_cert_redelivered` and audit's `carried_retired_key_cert_keeps_window_fails` run it in unit tests; no agent host does, and ca-rotation.md and host-setup.md label it UNVERIFIED on a real host.
+- The emergency retirement of a draining key end to end: TestCATransitions' `emergency_retires_draining_ok`, the builder's `retires_draining_and_next_ok` and TestCAChanges' `emergency_retires_draining` run it; no signer install, agent or sshd does.
+- A log with no `ca_init` entry: the signer of this version writes one at its genesis (internal/signer/trust.go:46, :154); audit verify's refusal of an unrecorded active entry above generation 1 in such a log, and its acceptance of an honest one, run in audit's unit tests only.
 - The refusals around a prepared key (a revocation by key of a prepared generation, and prepare of a key the KRL revokes) run in the signer's and audit's unit tests only; the runbook's check before signing (block B3) runs on no host.
 - That a signer before this version writes a log this version's audit verify refuses (a key revocation of a prepared key no bundle names, or a prepare of a key the KRL revokes by key): reasoned from the code at BASE (internal/signer/revoke.go:243, internal/signer/rotate.go:219). The refusal of such a log runs in audit's unit tests (`revoke_prepared_key_refused`, `prepare_revoked_key_refused`, on logs built entry by entry as such a signer writes them); no test runs a signer of BASE and then the audit of this version over its log, and the runbook's advice for that case (block B3) runs on no host.
 - A draining key revoked by key against a real sshd: the signer's `revoke_draining_ca_key_accepted` and audit's `revoke_draining_ca_key_verifies` run, nothing with sshd; the entry stays draining until its trusted until.
