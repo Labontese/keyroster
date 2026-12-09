@@ -76,7 +76,9 @@ func TestEmergencyRunbook(t *testing.T) {
 			"an entry that was retired before gets no change line and shows as retired in the summary's CA keys list",
 			"UNVERIFIED end to end: no test replaces a machine CA end to end",
 			"trust the old key, and a next key that the successor retired, until they apply the successor or a KRL that revokes that key",
-			"a host key whose latest certificate a revocation recovery carried gets none and waits out that certificate's window, UNVERIFIED on a real host",
+			// P60, in place of P40: the carried host certificate after an
+			// emergency.
+			"a host key whose latest certificate a revocation recovery carried gets its certificate of the new key at once as well, since the emergency retires every other host CA key and a host agent refuses a certificate of a retired key, UNVERIFIED on a real host",
 			"one admin revokes by key every key this successor retired that you do not trust, one keyroster revoke key each: the compromised key, and a next key that was not made the replacement",
 			"Each of them takes its own explicit-key slot of the KRL for good",
 			"the entry stays draining until its trusted until (UNVERIFIED against sshd: the signer's and audit's unit tests only)",
@@ -144,7 +146,9 @@ func TestEmergencyRunbook(t *testing.T) {
 		w := window(t, "host-setup.md", &signingSection{id: "host_certificates", file: "host-setup.md", section: "Host certificates"})
 		requirePhrases(t, `host-setup.md "Host certificates"`, w,
 			"A change of the host CA key is the other", // P30
-			"A host key whose latest certificate a revocation recovery carried, rather than the signer issuing it, gets no such exception: after a change of the host CA key it waits out that certificate's window (UNVERIFIED on a real host)", // P54
+			// P61, in place of P54, and P62: the carried host certificate.
+			"A host key whose latest certificate a revocation recovery carried, rather than the signer issuing it, gets that exception only once the bundle in force no longer trusts the key that signed it (retired, absent, or draining past its end), since a host agent refuses such a certificate; while that key is trusted, a request inside that certificate's window gets it back (UNVERIFIED on a real host)",
+			"signed by a draining host CA key that an admin revoked by key: the bundle still trusts that key, so the signer re-delivers the certificate inside its window, and the agent refuses it because the KRL revokes its CA key (UNVERIFIED: reasoned from the code, not run)",
 		)
 	})
 	t.Run("signer_install_key_revoked", func(t *testing.T) {
