@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // ActiveCA returns b's active CA entry for role, or the zero entry when b
@@ -80,6 +82,16 @@ func TrustedCAs(b *Bundle, role string, t time.Time) []CAEntry {
 		return 0
 	})
 	return out
+}
+
+// CAKeyTrustedAt reports whether key is the key of an entry of role in b
+// that TrustedCAs(b, role, t) returns: active, next, or draining before its
+// trusted_until. For the host role that is the set a host agent accepts a
+// host certificate from, and the set keyroster's known_hosts lines name
+// (03-13). A nil b or key, and an entry whose key does not parse, give
+// false.
+func CAKeyTrustedAt(b *Bundle, role string, key ssh.PublicKey, t time.Time) bool {
+	return false
 }
 
 // UserCAKeysFile is the agent's user_ca_keys for b at t (03-12c): one

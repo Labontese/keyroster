@@ -17,7 +17,11 @@ const MaxHostLifetime = 2592000
 // cap recorded at its issuance (the host_issue leaf's CapSeconds), the
 // directory version it was issued under, whether it was revoked, at which
 // directory version, and whether a revocation_recovery carried it (Carried)
-// rather than a host_issue leaf issuing it (03-13).
+// rather than a host_issue leaf issuing it (03-13). CAKeyTrusted is not
+// index state: the caller sets it, at the request's time, to whether the
+// trust bundle in force trusts the certificate's signing key for the host
+// role (trust.CAKeyTrustedAt: active, next, or draining before its end),
+// the keys a host agent accepts a host certificate from (03-13).
 type HostPrev struct {
 	Cert           *ssh.Certificate
 	CapSeconds     uint64
@@ -25,6 +29,7 @@ type HostPrev struct {
 	Revoked        bool
 	RevokedAtDir   uint64
 	Carried        bool
+	CAKeyTrusted   bool
 }
 
 // HostCertRecent is the one host_cert_recent rule (03-09, Q-09-2, Q-09-5,

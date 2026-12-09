@@ -374,7 +374,10 @@ func TestEmergencyPrepare(t *testing.T) {
 // a host key's new request inside its latest certificate's window gets a
 // certificate of the new key, and a second request inside that
 // certificate's window gets it back; under one key the window holds as
-// before.
+// before. A certificate a recovery carried keeps its window against a new
+// key only while the installed bundle trusts the key that signed it: one
+// of the retired key lifts it, one of a draining key keeps it, and a
+// certificate issued after a carried one lifts it after a switch.
 func TestEmergencyHostCert(t *testing.T) {
 	// replaced issues c1 to web1's key, then 10 s later, with the signer
 	// stopped, prepares host generation 2 and installs the emergency that
@@ -420,37 +423,127 @@ func TestEmergencyHostCert(t *testing.T) {
 			t.Fatalf("audit after the re-delivery: %v", err)
 		}
 	})
-	t.Run("carried_retired_key_cert_redelivered", func(t *testing.T) {
-		// A recovery carries a certificate of web1's key signed by the
-		// retired host CA key, with a serial above c2's; it becomes the
-		// latest, and a carried certificate's signing key lifts no window,
-		// so a request 10 s after c2 gets it back (03-13).
-		h, k, c2, _ := replaced(t)
-		kid, err := cert.ParseKeyID(c2.KeyId)
+	// carry has a recovery carry a certificate of web1's key with c's
+	// principals and key ID but serial ser, signed by ca and issued at the
+	// second issued for 90 s, and returns it (03-13).
+	carry := func(t *testing.T, h *hostEnv, c *ssh.Certificate, ser uint64, ca ssh.Signer, issued uint64) *ssh.Certificate {
+		t.Helper()
+		kid, err := cert.ParseKeyID(c.KeyId)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ser := c2.Serial + 1
 		kid.Serial, kid.Request = ser, strings.Repeat("ef", 16)
 		carried, err := cert.Build(cert.Request{Profile: cert.Profile{CertType: ssh.HostCert, MaxTTL: time.Hour}, Subject: h.ed.PublicKey(),
-			Principals: c2.ValidPrincipals, Now: time.Unix(int64(issuedSecs(c2)), 0), ValidFor: 90 * time.Second, Serial: ser, KeyID: kid}, //nolint:gosec // G115: test times
-			h.fx.Roles[keystore.RoleHost], rand.Reader)
+			Principals: c.ValidPrincipals, Now: time.Unix(int64(issued), 0), ValidFor: 90 * time.Second, Serial: ser, KeyID: kid}, //nolint:gosec // G115: test times
+			ca, rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
 		h.recover(t, h.recoveryRequest(t, nil, []wire.RecoveredCertificate{{Cert: carried.Marshal()}}, nil))
+		return carried
+	}
+	// switchHost prepares host generation 2 and installs, at the next whole
+	// second and 10 s later, the successor that adds it as next and the
+	// switch that makes it active and generation 1 draining (03-13).
+	switchHost := func(t *testing.T, k *swKit) {
+		t.Helper()
+		at := k.ceremonyTime(t)
+		k.ceremony1(t, at, keystore.RoleHost)
+		k.at(t, at.Add(10*time.Second))
+		if _, err := k.install(t, k.switchDocs(t, at, 0, trust.RoleHost), true); err != nil {
+			t.Fatalf("the host switch install: %v", err)
+		}
+	}
+	t.Run("carried_retired_key_cert_new_key_at_once", func(t *testing.T) {
+		// A recovery carries a certificate of web1's key signed by the
+		// retired host CA key, with a serial above c2's; it becomes the
+		// latest, but a host agent refuses a certificate of a retired key,
+		// so a request 10 s after c2 gets one of the new key, and a request
+		// 10 s after that gets it back (03-13).
+		h, k, c2, _ := replaced(t)
+		ser := c2.Serial + 1
+		carry(t, h, c2, ser, h.fx.Roles[keystore.RoleHost], issuedSecs(c2))
 		before := h.leafCount(tlog.KindHostIssue)
 		h.tickTo(issuedSecs(c2) + 10)
 		c3, r3 := h.mustHost(h.hostReq(h.ed, "web1"))
-		if !bytes.Equal(c3.Marshal(), carried.Marshal()) || r3.Serial != ser {
-			t.Fatalf("a request 10 s after c2, after a recovery carried a certificate of the retired host CA key, got serial %d signed by %s, want the carried certificate back (serial %d)",
-				r3.Serial, ssh.FingerprintSHA256(c3.SignatureKey), ser)
+		if !bytes.Equal(c3.SignatureKey.Marshal(), c2.SignatureKey.Marshal()) || r3.Serial <= ser {
+			t.Fatalf("a request 10 s after c2, after a recovery carried a certificate of the retired host CA key, got serial %d signed by %s, want a new certificate of generation 2's key %s with a serial above %d",
+				r3.Serial, ssh.FingerprintSHA256(c3.SignatureKey), ssh.FingerprintSHA256(c2.SignatureKey), ser)
+		}
+		if n := h.leafCount(tlog.KindHostIssue); n != before+1 {
+			t.Fatalf("%d host_issue leaves after the new certificate, want %d", n, before+1)
+		}
+		h.tickTo(issuedSecs(c3) + 10)
+		c4, r4 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if !bytes.Equal(c4.Marshal(), c3.Marshal()) || r4.Serial != r3.Serial {
+			t.Fatalf("a request 10 s after c3 got serial %d, want c3 back (serial %d)", r4.Serial, r3.Serial)
+		}
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit after the new certificate: %v", err)
+		}
+	})
+	t.Run("carried_draining_key_cert_redelivered", func(t *testing.T) {
+		// After a switch of the host CA, a recovery carries a certificate
+		// of web1's key signed by the draining key, which a host agent
+		// still accepts, with a serial above c1's; it becomes the latest
+		// and keeps its window against the new key, so a request 10 s
+		// later gets it back (03-13).
+		h := newHostEnv(t, 90)
+		k := newSwKit(h.revokeEnv)
+		c1, _ := h.mustHost(h.hostReq(h.ed, "web1"))
+		h.tickTo(issuedSecs(c1) + 10)
+		switchHost(t, k)
+		now := uint64(k.now().Unix()) //nolint:gosec // G115: after 1970
+		ser := c1.Serial + 1
+		carried := carry(t, h, c1, ser, h.fx.Roles[keystore.RoleHost], now)
+		before := h.leafCount(tlog.KindHostIssue)
+		h.tickTo(now + 10)
+		c2, r2 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if !bytes.Equal(c2.Marshal(), carried.Marshal()) || r2.Serial != ser {
+			t.Fatalf("a request 10 s after a recovery carried a certificate of the draining host CA key got serial %d signed by %s, want the carried certificate back (serial %d)",
+				r2.Serial, ssh.FingerprintSHA256(c2.SignatureKey), ser)
 		}
 		if n := h.leafCount(tlog.KindHostIssue); n != before {
 			t.Fatalf("%d host_issue leaves after the re-delivery, want %d", n, before)
 		}
 		if err := k.audit(t); err != nil {
 			t.Fatalf("audit after the re-delivery: %v", err)
+		}
+	})
+	t.Run("carried_then_issued_then_switch_lifts_once", func(t *testing.T) {
+		// A recovery carries a certificate of web1's key signed by the
+		// active host CA key; 40 s later, past its window, a request gets a
+		// new certificate c2, which replaces it as the latest; after a
+		// switch of the host CA, a request inside c2's window gets one of
+		// the new key at once, though the old key still drains, and a
+		// request 10 s later gets that one back (03-13).
+		h := newHostEnv(t, 90)
+		k := newSwKit(h.revokeEnv)
+		c1, _ := h.mustHost(h.hostReq(h.ed, "web1"))
+		carried := carry(t, h, c1, c1.Serial+1, h.fx.Roles[keystore.RoleHost], issuedSecs(c1))
+		h.tickTo(issuedSecs(carried) + 40)
+		c2, r2 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if r2.Serial <= carried.Serial {
+			t.Fatalf("a request 40 s after the carried certificate got serial %d, want a new certificate above %d", r2.Serial, carried.Serial)
+		}
+		h.tickTo(issuedSecs(c2) + 5)
+		switchHost(t, k)
+		before := h.leafCount(tlog.KindHostIssue)
+		c3, r3 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if bytes.Equal(c3.SignatureKey.Marshal(), c2.SignatureKey.Marshal()) || r3.Serial <= r2.Serial {
+			t.Fatalf("a request %d s after c2, after the host switch, got serial %d signed by %s, want a new certificate of generation 2's key",
+				issuedSecs(c3)-issuedSecs(c2), r3.Serial, ssh.FingerprintSHA256(c3.SignatureKey))
+		}
+		if n := h.leafCount(tlog.KindHostIssue); n != before+1 {
+			t.Fatalf("%d host_issue leaves after the new certificate, want %d", n, before+1)
+		}
+		h.tickTo(issuedSecs(c3) + 10)
+		c4, r4 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if !bytes.Equal(c4.Marshal(), c3.Marshal()) || r4.Serial != r3.Serial {
+			t.Fatalf("a request 10 s after c3 got serial %d, want c3 back (serial %d)", r4.Serial, r3.Serial)
+		}
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit after the switch: %v", err)
 		}
 	})
 	t.Run("same_key_inside_window_redelivered", func(t *testing.T) {

@@ -3996,6 +3996,63 @@ func (hf *hostFixture) hostCAChange() {
 	hf.hostCA = k
 }
 
+// hostSwitch logs generation 2 of the host CA, a fresh key, as a
+// ca_generation entry and installs a version 2 successor that adds it as
+// next, then a version 3 successor, issued at the next entry's whole
+// seconds, that makes it active and generation 1 draining until the floor
+// of that switch; it makes the new key hf.hostCA and returns the draining
+// end in Unix seconds (03-13).
+func (hf *hostFixture) hostSwitch() uint64 {
+	hf.t.Helper()
+	k := newSigner(hf.t, "ed25519")
+	hf.add(tlog.KindCAGeneration, caGenBody(hf.t, "host", 2, k.PublicKey()))
+	v2 := hf.signDocs(hf.successor(hf.docs, func(b *trust.Bundle) {
+		b.CAs = slices.Clone(b.CAs)
+		at := slices.IndexFunc(b.CAs, func(c trust.CAEntry) bool { return c.Role == trust.RoleHost && c.Generation == 1 })
+		e := trust.CAEntry{Role: trust.RoleHost, Key: trust.FormatKey(k.PublicKey()), Alg: k.PublicKey().Type(), Custody: "agent", State: "next", Generation: 2}
+		b.CAs = slices.Insert(b.CAs, at+1, e)
+	}), hf.pol, hf.root)
+	hf.addBundle(v2)
+	prev, err := trust.ParseBundle(v2.bundle)
+	if err != nil {
+		hf.t.Fatal(err)
+	}
+	next := *prev
+	next.Version, next.Prev = 3, trust.SHA256Hex(v2.bundle)
+	next.IssuedAt = time.Unix(int64(hf.leafSecs()), 0).UTC().Format(trust.TimeFormat) //nolint:gosec // G115: a test time
+	tu, err := trust.DrainFloor(next.IssuedAt, hf.hostCap(), hf.hostCap())
+	if err != nil {
+		hf.t.Fatal(err)
+	}
+	next.CAs = slices.Clone(prev.CAs)
+	for i := range next.CAs {
+		switch ca := &next.CAs[i]; {
+		case ca.Role == trust.RoleHost && ca.State == "active":
+			ca.State, ca.TrustedUntil = "draining", time.Unix(int64(tu), 0).UTC().Format(trust.TimeFormat) //nolint:gosec // G115: a test time
+		case ca.Role == trust.RoleHost && ca.State == "next":
+			ca.State = "active"
+		}
+	}
+	hf.addBundle(hf.signDocs(&next, hf.pol, hf.root))
+	hf.hostCA = k
+	return tu
+}
+
+// carryOld logs a revocation_recovery that carries a certificate of hf's
+// first key signed by old, with the next serial, and the krl_publish
+// after it under bundle version bundle (03-13).
+func (hf *hostFixture) carryOld(old ssh.Signer, bundle uint64) {
+	hf.t.Helper()
+	rf := hf.rf()
+	hf.serial++
+	cur := hf.hostCA
+	hf.hostCA = old
+	lost := rf.lostHostCertFor(hf, hf.serial)
+	hf.hostCA = cur
+	rf.recover(nil, []wire.RecoveredCertificate{{Cert: lost.Marshal()}}, nil)
+	rf.publish(func(o *publishOpts) { o.bundle = bundle })
+}
+
 // TestVerifyHostIssue: audit verify re-proves every host_issue entry from
 // the log alone, with the signer's rules (03-09).
 func TestVerifyHostIssue(t *testing.T) {
@@ -4096,12 +4153,13 @@ func TestVerifyHostIssue(t *testing.T) {
 		hf.addHost(hf.key, nil, nil, nil)
 		hf.wantFail(t, "host_cert_recent")
 	})
-	t.Run("carried_retired_key_cert_keeps_window_fails", func(t *testing.T) {
+	t.Run("carried_retired_key_cert_lifts_window_once", func(t *testing.T) {
 		// After a host CA change and its one extra certificate, a recovery
 		// carries a certificate of the same host key signed by the retired
 		// host CA key, with a serial above the latest; it becomes the
-		// latest, and a carried certificate's signing key lifts no window
-		// (03-13).
+		// latest, but a host agent refuses a certificate of a retired key,
+		// so the next request gets one of the new key at once, and the one
+		// after it waits out that certificate's window (03-13).
 		hf := newHostFixture(t, 90)
 		old := hf.hostCA
 		hf.addHost(hf.key, nil, nil, nil)
@@ -4109,14 +4167,63 @@ func TestVerifyHostIssue(t *testing.T) {
 		hf.hostCAChange()
 		hf.addHost(hf.key, nil, nil, nil)
 		hf.advance(5 * time.Second)
-		rf := hf.rf()
-		hf.serial++
-		cur := hf.hostCA
-		hf.hostCA = old
-		lost := rf.lostHostCertFor(hf, hf.serial)
-		hf.hostCA = cur
-		rf.recover(nil, []wire.RecoveredCertificate{{Cert: lost.Marshal()}}, nil)
-		rf.publish(func(o *publishOpts) { o.bundle = 2 })
+		hf.carryOld(old, 2)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantFail(t, "host_cert_recent")
+	})
+	t.Run("carried_draining_key_cert_keeps_window_fails", func(t *testing.T) {
+		// After a switch of the host CA, a recovery carries a certificate
+		// of the host key signed by the draining key, which a host agent
+		// still accepts: it keeps its window against the new key (03-13).
+		hf := newHostFixture(t, 90)
+		old := hf.hostCA
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.hostSwitch()
+		hf.advance(5 * time.Second)
+		hf.carryOld(old, 3)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantFail(t, "host_cert_recent")
+	})
+	t.Run("carried_draining_key_cert_past_end_lifts_window_passes", func(t *testing.T) {
+		// The same carried certificate of the draining key, carried 10 s
+		// before the draining end: a request 5 s after that end, inside the
+		// carried certificate's window, gets a certificate of the new key,
+		// because at that second a host agent no longer trusts the draining
+		// key (03-13).
+		hf := newHostFixture(t, 90)
+		old := hf.hostCA
+		tu := hf.hostSwitch()
+		hf.advance(time.Duration((tu-10)*1e6-hf.micros) * time.Microsecond) //nolint:gosec // G115: a test time
+		hf.carryOld(old, 3)
+		hf.wantPass(t)
+		hf.advance(15 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+	})
+	t.Run("carried_then_issued_then_switch_lifts_once", func(t *testing.T) {
+		// A recovery carries a certificate of the host key signed by the
+		// active host CA key; 40 s later, past its window, a host_issue
+		// issues one, which replaces it as the latest; after a switch of
+		// the host CA the next request gets a certificate of the new key
+		// at once, though the old key still drains, and the one after it
+		// waits out that certificate's window (03-13).
+		hf := newHostFixture(t, 90)
+		hf.carryOld(hf.hostCA, 1)
+		hf.advance(40 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.hostSwitch()
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
 		hf.wantPass(t)
 		hf.advance(5 * time.Second)
 		hf.addHost(hf.key, nil, nil, nil)

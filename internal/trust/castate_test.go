@@ -677,6 +677,46 @@ func TestTrustedCAs(t *testing.T) {
 	})
 }
 
+// TestCAKeyTrustedAt (03-13): a key is trusted for a role at a time
+// exactly when it is the key of an entry TrustedCAs returns for that role
+// then.
+func TestCAKeyTrustedAt(t *testing.T) {
+	end := mustTime(t, drainEnd)
+	b, _ := caPair(t, rotationUsers(t), nil, nil)
+	key := func(seed byte) ssh.PublicKey { return p256Key(t, seed).PublicKey() }
+	t.Run("trusted_set", func(t *testing.T) {
+		for seed, want := range map[byte]bool{seedCAOther: false, seedCANext: true, seedUserCA: true, seedCANext2: true} {
+			if got := CAKeyTrustedAt(b, RoleUser, key(seed), end.Add(-time.Hour)); got != want {
+				t.Fatalf("the user key of seed %d an hour before the drain end: %v, want %v", seed, got, want)
+			}
+		}
+	})
+	t.Run("draining_until_its_end", func(t *testing.T) {
+		if !CAKeyTrustedAt(b, RoleUser, key(seedCANext), end.Add(-time.Second)) {
+			t.Fatal("the draining key 1 s before its end: false, want true")
+		}
+		if CAKeyTrustedAt(b, RoleUser, key(seedCANext), end) {
+			t.Fatal("the draining key at its end: true, want false")
+		}
+	})
+	t.Run("role_and_absent_key", func(t *testing.T) {
+		if !CAKeyTrustedAt(b, RoleHost, key(seedHostCA), end) {
+			t.Fatal("the host CA key for the host role: false, want true")
+		}
+		if CAKeyTrustedAt(b, RoleUser, key(seedHostCA), end) {
+			t.Fatal("the host CA key for the user role: true, want false")
+		}
+		if CAKeyTrustedAt(b, RoleUser, key(seedCARotate), end) {
+			t.Fatal("a key no entry names: true, want false")
+		}
+	})
+	t.Run("nil_bundle_or_key", func(t *testing.T) {
+		if CAKeyTrustedAt(nil, RoleUser, key(seedUserCA), end) || CAKeyTrustedAt(b, RoleUser, nil, end) {
+			t.Fatal("a nil bundle or key: true, want false")
+		}
+	})
+}
+
 // TestUserCAKeysFile (03-12c): the agent's user_ca_keys is one plain key
 // line per trusted entry, user role then machine role, each by
 // generation.
