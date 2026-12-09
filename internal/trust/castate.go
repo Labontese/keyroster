@@ -1,6 +1,7 @@
 package trust
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"slices"
@@ -91,6 +92,15 @@ func TrustedCAs(b *Bundle, role string, t time.Time) []CAEntry {
 // (03-13). A nil b or key, and an entry whose key does not parse, give
 // false.
 func CAKeyTrustedAt(b *Bundle, role string, key ssh.PublicKey, t time.Time) bool {
+	if b == nil || key == nil {
+		return false
+	}
+	want := key.Marshal()
+	for _, ca := range TrustedCAs(b, role, t) {
+		if pub, err := ParseKey(ca.Key); err == nil && bytes.Equal(pub.Marshal(), want) {
+			return true
+		}
+	}
 	return false
 }
 

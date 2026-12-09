@@ -113,7 +113,7 @@ func (s *Signer) HostIssue(ctx context.Context, peer Peer, req *wire.HostIssueRe
 		// no new leaf (Q-09-4).
 		d := ""
 		if haveLatest {
-			d = cert.HostCertRecent(latest.prev(), uint64(max(now.Unix(), 0)), capInForce, s.directoryVersion, entry.Principals, caKey.PublicKey())
+			d = cert.HostCertRecent(s.hostPrev(latest, now), uint64(max(now.Unix(), 0)), capInForce, s.directoryVersion, entry.Principals, caKey.PublicKey())
 		}
 		switch {
 		case haveLatest && latest.reqSHA256 == sha256.Sum256(signed) && d != "cert_revoked" && !latest.revoked && uint64(max(now.Unix(), 0)) < latest.cert.ValidBefore:
@@ -139,6 +139,19 @@ func (s *Signer) redeliverLocked(peer Peer, hostKey ssh.PublicKey, l hostLatest,
 	return &wire.IssueResponse{Cert: slices.Clone(l.certBytes), Serial: l.serial, LeafIndex: l.leaf}
 }
 
+// hostPrev is l as cert.HostCertRecent takes it at now, with CAKeyTrusted
+// set to whether the installed bundle trusts l's signing key for the host
+// role at now (trust.CAKeyTrustedAt, 03-13). The installed bundle is the
+// bundle in force for every leaf this signer appends until it restarts
+// (checkTrustCurrent), so audit verify, which sets CAKeyTrusted from the
+// bundle in force at the entry, sees the same bundle. A trusted_until has
+// whole seconds, so now and its Unix second give the same answer.
+func (s *Signer) hostPrev(l hostLatest, now time.Time) cert.HostPrev {
+	p := l.prev()
+	p.CAKeyTrusted = trust.CAKeyTrustedAt(s.bundle, trust.RoleHost, l.cert.SignatureKey, now)
+	return p
+}
+
 // hostLifetime is the lifetime the signer chooses for a host certificate:
 // min(maxHostLifetime, the host profile's cap in force), in seconds
 // (Q-09-6). It is also the host_issue leaf's CapSeconds.
@@ -162,8 +175,9 @@ func (s *Signer) issueHostLocked(ctx context.Context, peer Peer, req *wire.HostI
 	// A change of the CA key that signs lifts the window once (cert.HostCertRecent, 03-13): that request draws a serial, so below the serial
 	// high-water mark it is refused clock_regression instead of re-delivered.
 	if latest, ok := s.loaded.hosts.latest[trust.FormatKey(hostKey)]; ok {
-		nowSecs := uint64(max(s.clock().Unix(), 0))
-		switch cert.HostCertRecent(latest.prev(), nowSecs, capInForce, s.directoryVersion, entry.Principals, caKey.PublicKey()) {
+		now := s.clock()
+		nowSecs := uint64(max(now.Unix(), 0))
+		switch cert.HostCertRecent(s.hostPrev(latest, now), nowSecs, capInForce, s.directoryVersion, entry.Principals, caKey.PublicKey()) {
 		case "cert_revoked":
 			return nil, refusalErr(wire.CodeRefused, "cert_revoked", nil)
 		case "host_cert_recent":

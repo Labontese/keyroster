@@ -42,13 +42,18 @@ type HostPrev struct {
 //   - "cert_revoked" while prev is revoked and no newer directory version
 //     than the one in force when it was revoked is installed (Q-09-5); ""
 //     once one is;
-//   - "" when prev and signedBy are both given, prev is not Carried and
-//     prev was signed by another key than signedBy, the key that signs the
-//     new certificate: a change of the host CA key lifts the bound once per
-//     host key per change (03-13); a carried prev, or a nil on either side,
-//     keeps the rule below, because a certificate a recovery carried may be
-//     signed by any CA key of its role in the bundle, retired ones too, and
-//     its key says nothing about a change of the key that signs;
+//   - "" when prev and signedBy are both given, prev was signed by another
+//     key than signedBy, the key that signs the new certificate, and prev
+//     is not both Carried and CAKeyTrusted: a change of the host CA key
+//     lifts the bound once per host key per change (03-13). A nil on either
+//     side keeps the rule below, and so does a carried prev whose signing
+//     key the bundle in force still trusts, because a certificate a
+//     recovery carried may be signed by any CA key of its role in the
+//     bundle and its key says nothing about a change of the key that signs.
+//     A carried prev whose key is retired, absent or past its draining end
+//     lifts the bound as an issued one does, since a host agent refuses it;
+//     so a certificate forged with a retired CA key and carried in still
+//     yields one extra certificate per host key;
 //   - "" when the principals differ (as sorted lists) and prev was issued
 //     under an older directory version: an admin-signed principal change
 //     lifts the bound once per host key per directory version (Q-09-2);
@@ -62,7 +67,9 @@ type HostPrev struct {
 // The signer passes uint64(now.Unix()), the instant it gives cert.Build;
 // audit passes the new certificate's ValidAfter + 300. The signer passes its
 // host CA key in force as signedBy; audit passes the new certificate's
-// SignatureKey.
+// SignatureKey. Each sets prev.CAKeyTrusted at that now from its bundle in
+// force: the signer's installed bundle, audit's bundle at the entry, which
+// is the same bundle (03-13).
 func HostCertRecent(prev HostPrev, now, capInForce, curDir uint64, principals []string, signedBy ssh.PublicKey) string {
 	if prev.Cert == nil {
 		return ""
@@ -76,9 +83,9 @@ func HostCertRecent(prev HostPrev, now, capInForce, curDir uint64, principals []
 	// A change of the key that signs host certificates (an emergency
 	// replacement or a switch of the host CA, 03-13) lifts the window once:
 	// the new certificate becomes prev, so a second request inside its
-	// window is re-delivered. Only a prev the signer issued counts; a
-	// carried one keeps the window (03-13).
-	if !prev.Carried && prev.Cert.SignatureKey != nil && signedBy != nil && !bytes.Equal(prev.Cert.SignatureKey.Marshal(), signedBy.Marshal()) {
+	// window is re-delivered. A carried prev keeps the window only while
+	// the bundle in force trusts its signing key (03-13).
+	if (!prev.Carried || !prev.CAKeyTrusted) && prev.Cert.SignatureKey != nil && signedBy != nil && !bytes.Equal(prev.Cert.SignatureKey.Marshal(), signedBy.Marshal()) {
 		return ""
 	}
 	if !sameSorted(prev.Cert.ValidPrincipals, principals) && prev.IssuedUnderDir < curDir {

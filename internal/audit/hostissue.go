@@ -49,7 +49,8 @@ const maxHostLifetimeSeconds = 2592000
 //     certificate's lifetime, and cert.HostCertRecent, the signer's own
 //     rule, with the certificate's issuance second as now, the cap and the
 //     directory version in force and the entry's principals and the
-//     certificate's signing key, allows it
+//     certificate's signing key, and whether the bundle in force trusts
+//     the previous certificate's signing key then (03-13), allows it
 //     (host_cert_recent and cert_revoked, keyed by host key, Q-09-2,
 //     Q-09-5, Q-09-6).
 //
@@ -173,12 +174,13 @@ func verifyHostIssue(index uint64, body *tlog.HostIssueBody, leafMicros uint64, 
 	if body.CapSeconds != capInForce {
 		return nil, fmt.Errorf("entry records CapSeconds %d, but min(%d, the host cap %d s in force) is %d", body.CapSeconds, maxHostLifetimeSeconds, rawCap, capInForce)
 	}
-	switch d := cert.HostCertRecent(hosts.prev(trust.FormatKey(hostKey)), issuedSecs, rawCap, ds.version, entry.Principals, c.SignatureKey); d {
+	latest := hosts.prev(trust.FormatKey(hostKey), a.bundle, issuedSecs)
+	switch d := cert.HostCertRecent(latest, issuedSecs, rawCap, ds.version, entry.Principals, c.SignatureKey); d {
 	case "cert_revoked":
 		return nil, fmt.Errorf("the latest host certificate of key %s is revoked and no newer directory version is installed, so the signer refuses it (cert_revoked)", ssh.FingerprintSHA256(hostKey))
 	case "host_cert_recent":
 		return nil, fmt.Errorf("issued %d s after the previous host certificate of key %s, inside its window of a third of the host cap (host_cert_recent)",
-			issuedSecs-hosts.prev(trust.FormatKey(hostKey)).Cert.ValidAfter-backdateSeconds, ssh.FingerprintSHA256(hostKey))
+			issuedSecs-latest.Cert.ValidAfter-backdateSeconds, ssh.FingerprintSHA256(hostKey))
 	}
 	iss.hostIDs[reqID] = index
 	iss.next(body.Serial)
@@ -242,14 +244,19 @@ func newHostsInForce() *hostsInForce {
 	return &hostsInForce{latest: map[string]hostLatest{}, bySerial: map[uint64]string{}, byKeyID: map[string]string{}, revokedKeys: map[string]bool{}}
 }
 
-// prev is key k's latest certificate as cert.HostCertRecent takes it (the
-// zero HostPrev for none).
-func (h *hostsInForce) prev(k string) cert.HostPrev {
+// prev is key k's latest certificate as cert.HostCertRecent takes it at
+// now, in Unix seconds (the zero HostPrev for none), with CAKeyTrusted set
+// to whether b, the bundle in force at the entry, trusts its signing key
+// for the host role then (trust.CAKeyTrustedAt), as the signer sets it from
+// its installed bundle (03-13).
+func (h *hostsInForce) prev(k string, b *trust.Bundle, now uint64) cert.HostPrev {
 	l, ok := h.latest[k]
 	if !ok {
 		return cert.HostPrev{}
 	}
-	return cert.HostPrev{Cert: l.cert, CapSeconds: l.capSeconds, IssuedUnderDir: l.issuedUnderDir, Revoked: l.revoked, RevokedAtDir: l.revokedAtDir, Carried: l.carried}
+	at := time.Unix(int64(min(now, uint64(1)<<62)), 0) //nolint:gosec // G115: clamped below 2^63
+	return cert.HostPrev{Cert: l.cert, CapSeconds: l.capSeconds, IssuedUnderDir: l.issuedUnderDir, Revoked: l.revoked, RevokedAtDir: l.revokedAtDir, Carried: l.carried,
+		CAKeyTrusted: trust.CAKeyTrustedAt(b, trust.RoleHost, l.cert.SignatureKey, at)}
 }
 
 // record makes c, with cap and dir, the latest of its key: a verified
