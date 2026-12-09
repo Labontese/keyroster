@@ -37,10 +37,13 @@ type HostPrev struct {
 //   - "cert_revoked" while prev is revoked and no newer directory version
 //     than the one in force when it was revoked is installed (Q-09-5); ""
 //     once one is;
-//   - "" when prev and signedBy are both given and prev was signed by
-//     another key than signedBy, the key that signs the new certificate: a
-//     change of the host CA key lifts the bound once per host key per
-//     change (03-13); a nil on either side keeps the rule below;
+//   - "" when prev and signedBy are both given, prev is not Carried and
+//     prev was signed by another key than signedBy, the key that signs the
+//     new certificate: a change of the host CA key lifts the bound once per
+//     host key per change (03-13); a carried prev, or a nil on either side,
+//     keeps the rule below, because a certificate a recovery carried may be
+//     signed by any CA key of its role in the bundle, retired ones too, and
+//     its key says nothing about a change of the key that signs;
 //   - "" when the principals differ (as sorted lists) and prev was issued
 //     under an older directory version: an admin-signed principal change
 //     lifts the bound once per host key per directory version (Q-09-2);
@@ -68,8 +71,9 @@ func HostCertRecent(prev HostPrev, now, capInForce, curDir uint64, principals []
 	// A change of the key that signs host certificates (an emergency
 	// replacement or a switch of the host CA, 03-13) lifts the window once:
 	// the new certificate becomes prev, so a second request inside its
-	// window is re-delivered.
-	if prev.Cert.SignatureKey != nil && signedBy != nil && !bytes.Equal(prev.Cert.SignatureKey.Marshal(), signedBy.Marshal()) {
+	// window is re-delivered. Only a prev the signer issued counts; a
+	// carried one keeps the window (03-13).
+	if !prev.Carried && prev.Cert.SignatureKey != nil && signedBy != nil && !bytes.Equal(prev.Cert.SignatureKey.Marshal(), signedBy.Marshal()) {
 		return ""
 	}
 	if !sameSorted(prev.Cert.ValidPrincipals, principals) && prev.IssuedUnderDir < curDir {

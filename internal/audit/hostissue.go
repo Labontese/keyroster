@@ -182,7 +182,7 @@ func verifyHostIssue(index uint64, body *tlog.HostIssueBody, leafMicros uint64, 
 	}
 	iss.hostIDs[reqID] = index
 	iss.next(body.Serial)
-	hosts.record(c, body.CapSeconds, body.DirectoryVersion)
+	hosts.record(c, body.CapSeconds, body.DirectoryVersion, false)
 	return c, nil
 }
 
@@ -213,13 +213,15 @@ func verifyHostPoPEvidence(ev []wire.Evidence, signed []byte, key ssh.PublicKey)
 func hostCertKeyID(c *ssh.Certificate) (cert.KeyID, error) { return cert.ParseKeyID(c.KeyId) }
 
 // hostLatest is the latest host certificate audit verify knows for one
-// host key (03-09), as the signer's host index keeps it.
+// host key (03-09), as the signer's host index keeps it, with whether a
+// recovery carried it (03-13).
 type hostLatest struct {
 	cert           *ssh.Certificate
 	capSeconds     uint64
 	issuedUnderDir uint64
 	revoked        bool
 	revokedAtDir   uint64
+	carried        bool
 }
 
 // hostsInForce is audit verify's derivation of the signer's host index
@@ -247,18 +249,19 @@ func (h *hostsInForce) prev(k string) cert.HostPrev {
 	if !ok {
 		return cert.HostPrev{}
 	}
-	return cert.HostPrev{Cert: l.cert, CapSeconds: l.capSeconds, IssuedUnderDir: l.issuedUnderDir, Revoked: l.revoked, RevokedAtDir: l.revokedAtDir}
+	return cert.HostPrev{Cert: l.cert, CapSeconds: l.capSeconds, IssuedUnderDir: l.issuedUnderDir, Revoked: l.revoked, RevokedAtDir: l.revokedAtDir, Carried: l.carried}
 }
 
-// record makes c, a verified host_issue certificate with cap and dir, the
-// latest of its key.
-func (h *hostsInForce) record(c *ssh.Certificate, capSeconds, dir uint64) {
+// record makes c, with cap and dir, the latest of its key: a verified
+// host_issue certificate, or with carried a certificate a recovery carried
+// (03-13).
+func (h *hostsInForce) record(c *ssh.Certificate, capSeconds, dir uint64, carried bool) {
 	k := trust.FormatKey(c.Key)
 	if old, ok := h.latest[k]; ok {
 		delete(h.bySerial, old.cert.Serial)
 		delete(h.byKeyID, old.cert.KeyId)
 	}
-	h.latest[k] = hostLatest{cert: c, capSeconds: capSeconds, issuedUnderDir: dir}
+	h.latest[k] = hostLatest{cert: c, capSeconds: capSeconds, issuedUnderDir: dir, carried: carried}
 	h.bySerial[c.Serial] = k
 	h.byKeyID[c.KeyId] = k
 }
@@ -282,7 +285,7 @@ func (h *hostsInForce) carry(c *ssh.Certificate, revoke bool) {
 	if c.ValidBefore > c.ValidAfter+backdateSeconds {
 		life = c.ValidBefore - c.ValidAfter - backdateSeconds
 	}
-	h.record(c, life, kid.Directory)
+	h.record(c, life, kid.Directory, true)
 	if revoke {
 		h.markRevoked(k)
 	}
