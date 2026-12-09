@@ -21,10 +21,10 @@ on:
 permissions: {}
 
 # The check names "e2e (9.5p1)", "e2e (10.5p1)", "e2e-probe (9.5p1)",
-# "e2e-probe (10.5p1)", "e2e-rotation (9.5p1)" and "e2e-rotation (10.5p1)"
-# are required status checks in the main-integrity ruleset. Renaming a job
-# or changing a matrix blocks every merge until the ruleset is updated (see
-# CONTRIBUTING.md).
+# "e2e-probe (10.5p1)", "e2e-rotation (9.5p1)", "e2e-rotation (10.5p1)",
+# "e2e-keyrotation (9.5p1)" and "e2e-keyrotation (10.5p1)" are required
+# status checks in the main-integrity ruleset. Renaming a job or changing a
+# matrix blocks every merge until the ruleset is updated (see CONTRIBUTING.md).
 jobs:
   e2e:
     name: e2e (${{ matrix.openssh }})
@@ -176,6 +176,53 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-rotation-logs-${{ env.OPENSSH_VERSION }}
+          path: e2e-logs/
+          retention-days: 7
+          if-no-files-found: warn
+
+  e2e-keyrotation:
+    name: e2e-keyrotation (${{ matrix.openssh }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        openssh: ["9.5p1", "10.5p1"]
+    env:
+      OPENSSH_VERSION: ${{ matrix.openssh }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # The same cache path and key as the e2e job: every job uses one build.
+      - name: Restore the OpenSSH build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/keyroster/openssh-${{ env.OPENSSH_VERSION }}
+          key: openssh-${{ runner.os }}-${{ env.OPENSSH_VERSION }}-${{ hashFiles('scripts/build-openssh.sh') }}
+      - name: Build OpenSSH (verified tarball)
+        run: bash scripts/build-openssh.sh "$OPENSSH_VERSION"
+      - name: Run the key-rotation e2e tests
+        run: |
+          mkdir -p e2e-logs
+          KEYROSTER_OPENSSH_PREFIX="$HOME/.cache/keyroster/openssh-$OPENSSH_VERSION" \
+            go test -tags "e2e e2ekeyrotation" -run '^(TestEmergencyCARotation)$' -count=1 -timeout 20m -v ./test/e2e/... 2>&1 | tee "e2e-logs/go-test-keyrotation-$OPENSSH_VERSION.log"
+      - name: Check that every key-rotation test ran and passed
+        run: |
+          for t in TestEmergencyCARotation; do grep -q -- "^--- PASS: $t (" "e2e-logs/go-test-keyrotation-$OPENSSH_VERSION.log" || { echo "the log has no PASS line for $t"; exit 1; }; done
+      - name: Upload the key-rotation logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-keyrotation-logs-${{ env.OPENSSH_VERSION }}
           path: e2e-logs/
           retention-days: 7
           if-no-files-found: warn

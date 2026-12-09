@@ -294,16 +294,19 @@ func (a *anchor) addGeneration(body *tlog.CAGenerationBody) error {
 	return nil
 }
 
-// checkLoggedGenerations requires every CA entry of b in state next, and,
-// once a ca_init entry has been seen, every active CA entry of a role it
-// named, to equal a recorded generation on role, generation, key,
-// algorithm and custody (03-12). A log with no ca_init entry before the
-// install gets the next rule only.
+// checkLoggedGenerations requires every CA entry of b in state next, every
+// active CA entry above generation 1, and, once a ca_init entry has been
+// seen, every active CA entry of a role it named, to equal a recorded
+// generation on role, generation, key, algorithm and custody (03-12). An
+// active entry above generation 1 is checked with or without a ca_init
+// entry (03-13), because an emergency successor can make a fresh key active
+// directly; a log with no ca_init entry leaves only the generation 1 active
+// entries unchecked, which only a ca_init entry records.
 func (r *generationRegistry) checkLoggedGenerations(b *trust.Bundle) error {
 	for _, ca := range b.CAs {
 		switch {
 		case ca.State == "next":
-		case ca.State == "active" && r.initSeen && r.initRoles[ca.Role]:
+		case ca.State == "active" && (ca.Generation > 1 || r.initSeen && r.initRoles[ca.Role]):
 		default:
 			continue
 		}
@@ -375,8 +378,9 @@ func (a *anchor) installAt(body *tlog.BundleInstallBody, opts Options, leafMicro
 	if err := trust.CheckAdminsNotRootSet(p, a.roots); err != nil {
 		return fmt.Errorf("trust bundle v%d: a root of an earlier trust bundle stays a root: %w", b.Version, err)
 	}
-	// A next CA entry, and an active one once a ca_init entry was seen,
-	// must be a generation the log records (03-12).
+	// A next CA entry, an active one above generation 1, and an active one
+	// of a role a ca_init entry named must be a generation the log records
+	// (03-12, 03-13).
 	if err := a.gens.checkLoggedGenerations(b); err != nil {
 		return err
 	}
@@ -1447,6 +1451,9 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 			body, err := tlog.DecodeCAGenerationBody(leaf.Body)
 			if err != nil {
 				return nil, fmt.Errorf("audit: entry %d: %w", want, err)
+			}
+			if revs.revokedKey(body.PublicKey) {
+				return nil, fmt.Errorf("audit: entry %d (%s): the key of ca_generation %d of %s was revoked by key in an earlier revoke entry, which the signer refuses (rotation_key_revoked)", want, leaf.Kind, body.Generation, body.Role)
 			}
 			if err := trustState.addGeneration(body); err != nil {
 				return nil, fmt.Errorf("audit: entry %d (%s): %w", want, leaf.Kind, err)

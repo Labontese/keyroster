@@ -50,10 +50,12 @@ import (
 //     their wire-byte order, each with the latest ValidBefore of those
 //     certificates; refused key_id_not_issued when there is none, so every
 //     key-ID entry expires (pre-merge review of PR #61, T-03-211);
-//   - key: the key itself, refused key_is_ca_of_this_installation when the
-//     bundle in force names it (CA-key revocation is 03-13's emergency
-//     path), and explicit_key_cap_reached when the revoked keys with it
-//     would exceed krl.MaxRevokedKeys or krl.MaxRevokedKeyBytes;
+//   - key: the key itself, refused key_is_ca_of_this_installation when it
+//     is an active or next CA key or the ops, log or root key of the
+//     bundle in force, or a stored CA key generation that bundle does not
+//     name retired or draining (a retired or draining CA key may be
+//     revoked, 03-13), and explicit_key_cap_reached when the revoked keys
+//     with it would exceed krl.MaxRevokedKeys or krl.MaxRevokedKeyBytes;
 //   - subject user or host (03-09b): every certificate this signer
 //     issued under the subject's CA role (subjectRole) whose kr1, kr2 or
 //     kr3 key ID names the subject and that is live at T
@@ -240,7 +242,19 @@ func (s *Signer) resolveRevokeLocked(ctx context.Context, tx *sql.Tx, req *wire.
 		}
 		return out, nil
 	case wire.TargetKey:
-		if s.installationKeys[string(req.Key)] {
+		gens, err := s.db.CAGenerationsTx(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		stored := make([][]byte, 0, len(gens))
+		for _, g := range gens {
+			stored = append(stored, g.PublicKey)
+		}
+		unrevocable, err := krl.UnrevocableKeys(s.bundle, stored)
+		if err != nil {
+			return nil, err
+		}
+		if unrevocable[string(req.Key)] {
 			return nil, refusalErr(wire.CodeRefused, "key_is_ca_of_this_installation", nil)
 		}
 		revs, err := s.db.RevocationsTx(ctx, tx)

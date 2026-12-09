@@ -255,7 +255,9 @@ func successorSigningSections() []*signingSection {
 			want: []string{"root rotation / policy change / re-sign", "Agreed policy change (the changed field names", "someone other than its proposer",
 				"checks every value", "next CA fingerprint as read from the signer console by",
 				// The switch (03-12e2).
-				"CA switch: role, new active fingerprint, draining fingerprint, trusted until and install by as read by", "doctor's pre-switch line"}},
+				"CA switch: role, new active fingerprint, draining fingerprint, trusted until and install by as read by", "doctor's pre-switch line",
+				// The emergency replacement (03-13).
+				"CA emergency: role, the retired fingerprint"}},
 		{id: "ca_next_sign", file: "ca-rotation.md", section: "Ceremony 1",
 			want: caChecks("none -> next", "fingerprint as read from the signer console")},
 		{id: "ca_abort_sign", file: "ca-rotation.md", section: "Abort",
@@ -266,6 +268,11 @@ func successorSigningSections() []*signingSection {
 		{id: "ca_switch_sign", file: "ca-rotation.md", section: "Ceremony 2",
 			want: caChecks("active -> draining, trusted until", "install by", "(advice)", "is advice and never a refusal", "next -> active",
 				"at or after the earliest", "stop issuing")},
+		// The emergency replacement (03-13): the checks of every successor
+		// signing, the two lines of each shape and the fingerprint refusal.
+		{id: "ca_emergency_sign", file: "ca-rotation.md", section: "Emergency: a CA key is compromised",
+			start: "### Sign the emergency successor", end: "### Install the emergency successor",
+			want: caChecks("active -> retired; EMERGENCY: retired without a drain", "none -> active", "next -> active", "ca_emergency_fingerprint_mismatch")},
 		{id: "host_setup_pop", file: "host-setup.md", section: "Registering a host in the directory",
 			want: []string{"successor_pop", "CHANGED"}},
 		{id: "machine_identities_pop", file: "machine-identities.md", section: "Renewal needs pop.machines",
@@ -361,6 +368,8 @@ var policyCheckPrefixes = []string{
 	"Root set: ", "CA entries: unchanged", "none -> next", "next -> retired",
 	// The switch (03-12e2).
 	"active -> draining, trusted until", "install by ", "next -> active",
+	// The emergency replacement (03-13).
+	"active -> retired; EMERGENCY", "none -> active",
 }
 
 // TestRootCeremonyPolicyChecks (03-14b, F04, F14): every successor-signing
@@ -814,7 +823,7 @@ var switchSections = []string{"Install a successor bundle: stop, install, start"
 // it removes, why serve and doctor refuse while the key is held, and how
 // to recover a restore older than the last switch; it reads as written in
 // its end state, naming neither 03-12e nor 03-12f outside a code span (the
-// later 03-13 is named).
+// later 03-13b, 03-13c and 03-13d are named).
 func TestSignerInstallSwitchFences(t *testing.T) {
 	data := string(readTestFile(t, filepath.Join("..", "..", "docs", "runbooks", "signer-install.md")))
 	flat := normalizeSpace(strings.ReplaceAll(data, "\\\n", " "))
@@ -822,7 +831,7 @@ func TestSignerInstallSwitchFences(t *testing.T) {
 		"install_previous_required", "install_previous_not_extended", "drain_window_too_short", "drain_window_too_long",
 		"ca-rotate retire-key", "active_key_unusable", "draining_key_still_usable", "ssh-add -d", "SSH_AUTH_SOCK",
 		"deleted from the token", "a fresh export", "lost switch bundle", "does not hold the old key",
-		"is a prefix of the newest saved export", "03-13",
+		"is a prefix of the newest saved export", "the log key rotates in 03-13b and the ops key in 03-13c", "those cases are 03-13d's",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("signer-install.md lacks %q", want)
@@ -1124,9 +1133,9 @@ func TestCARotationSwitchRunbook(t *testing.T) {
 		}
 		bare := inlineSpan.ReplaceAllString(prose.String(), "")
 		for _, m := range planNumber.FindAllStringSubmatch(bare, -1) {
-			// 03-12f and 03-12f2 are described in their end state; 03-13 and
-			// 03-16 are still to come (03-12f2).
-			if !slices.Contains([]string{"03-13", "03-16"}, m[1]) {
+			// 03-12f and 03-12f2 are described in their end state; 03-13b,
+			// 03-13c, 03-13d and 03-16 are still to come (03-13).
+			if !slices.Contains([]string{"03-13b", "03-13c", "03-13d", "03-16"}, m[1]) {
 				t.Errorf("ca-rotation.md names plan %s outside a code span; describe the rotation in its end state", m[1])
 			}
 		}

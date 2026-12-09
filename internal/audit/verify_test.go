@@ -3976,6 +3976,83 @@ func (hf *hostFixture) wantPass(t *testing.T) *Report {
 	return rep
 }
 
+// hostCAChange logs generation 2 of the host CA, a fresh key, as a
+// ca_generation entry, installs a version 2 successor whose host CA entry
+// of generation 1 is retired and whose generation 2 entry, of that key, is
+// active, and makes that key hf.hostCA (03-13). An active entry above
+// generation 1 needs a logged generation, with or without a ca_init entry.
+func (hf *hostFixture) hostCAChange() {
+	hf.t.Helper()
+	k := newSigner(hf.t, "ed25519")
+	hf.add(tlog.KindCAGeneration, caGenBody(hf.t, "host", 2, k.PublicKey()))
+	next := hf.successor(hf.docs, func(b *trust.Bundle) {
+		b.CAs = slices.Clone(b.CAs)
+		at := slices.IndexFunc(b.CAs, func(c trust.CAEntry) bool { return c.Role == trust.RoleHost && c.Generation == 1 })
+		b.CAs[at].State = "retired"
+		e := trust.CAEntry{Role: trust.RoleHost, Key: trust.FormatKey(k.PublicKey()), Alg: k.PublicKey().Type(), Custody: "agent", State: "active", Generation: 2}
+		b.CAs = slices.Insert(b.CAs, at+1, e)
+	})
+	hf.addBundle(hf.signDocs(next, hf.pol, hf.root))
+	hf.hostCA = k
+}
+
+// hostSwitch logs generation 2 of the host CA, a fresh key, as a
+// ca_generation entry and installs a version 2 successor that adds it as
+// next, then a version 3 successor, issued at the next entry's whole
+// seconds, that makes it active and generation 1 draining until the floor
+// of that switch; it makes the new key hf.hostCA and returns the draining
+// end in Unix seconds (03-13).
+func (hf *hostFixture) hostSwitch() uint64 {
+	hf.t.Helper()
+	k := newSigner(hf.t, "ed25519")
+	hf.add(tlog.KindCAGeneration, caGenBody(hf.t, "host", 2, k.PublicKey()))
+	v2 := hf.signDocs(hf.successor(hf.docs, func(b *trust.Bundle) {
+		b.CAs = slices.Clone(b.CAs)
+		at := slices.IndexFunc(b.CAs, func(c trust.CAEntry) bool { return c.Role == trust.RoleHost && c.Generation == 1 })
+		e := trust.CAEntry{Role: trust.RoleHost, Key: trust.FormatKey(k.PublicKey()), Alg: k.PublicKey().Type(), Custody: "agent", State: "next", Generation: 2}
+		b.CAs = slices.Insert(b.CAs, at+1, e)
+	}), hf.pol, hf.root)
+	hf.addBundle(v2)
+	prev, err := trust.ParseBundle(v2.bundle)
+	if err != nil {
+		hf.t.Fatal(err)
+	}
+	next := *prev
+	next.Version, next.Prev = 3, trust.SHA256Hex(v2.bundle)
+	next.IssuedAt = time.Unix(int64(hf.leafSecs()), 0).UTC().Format(trust.TimeFormat) //nolint:gosec // G115: a test time
+	tu, err := trust.DrainFloor(next.IssuedAt, hf.hostCap(), hf.hostCap())
+	if err != nil {
+		hf.t.Fatal(err)
+	}
+	next.CAs = slices.Clone(prev.CAs)
+	for i := range next.CAs {
+		switch ca := &next.CAs[i]; {
+		case ca.Role == trust.RoleHost && ca.State == "active":
+			ca.State, ca.TrustedUntil = "draining", time.Unix(int64(tu), 0).UTC().Format(trust.TimeFormat) //nolint:gosec // G115: a test time
+		case ca.Role == trust.RoleHost && ca.State == "next":
+			ca.State = "active"
+		}
+	}
+	hf.addBundle(hf.signDocs(&next, hf.pol, hf.root))
+	hf.hostCA = k
+	return tu
+}
+
+// carryOld logs a revocation_recovery that carries a certificate of hf's
+// first key signed by old, with the next serial, and the krl_publish
+// after it under bundle version bundle (03-13).
+func (hf *hostFixture) carryOld(old ssh.Signer, bundle uint64) {
+	hf.t.Helper()
+	rf := hf.rf()
+	hf.serial++
+	cur := hf.hostCA
+	hf.hostCA = old
+	lost := rf.lostHostCertFor(hf, hf.serial)
+	hf.hostCA = cur
+	rf.recover(nil, []wire.RecoveredCertificate{{Cert: lost.Marshal()}}, nil)
+	rf.publish(func(o *publishOpts) { o.bundle = bundle })
+}
+
 // TestVerifyHostIssue: audit verify re-proves every host_issue entry from
 // the log alone, with the signer's rules (03-09).
 func TestVerifyHostIssue(t *testing.T) {
@@ -4054,6 +4131,101 @@ func TestVerifyHostIssue(t *testing.T) {
 		hf := newHostFixture(t, 90)
 		hf.addHost(hf.key, nil, nil, nil)
 		hf.advance(10 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantFail(t, "host_cert_recent")
+	})
+	t.Run("host_ca_change_issues_at_once_passes", func(t *testing.T) {
+		hf := newHostFixture(t, 90)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.hostCAChange()
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+	})
+	t.Run("host_ca_change_second_inside_new_window_fails", func(t *testing.T) {
+		hf := newHostFixture(t, 90)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.hostCAChange()
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+		hf.advance(10 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantFail(t, "host_cert_recent")
+	})
+	t.Run("carried_retired_key_cert_lifts_window_once", func(t *testing.T) {
+		// After a host CA change and its one extra certificate, a recovery
+		// carries a certificate of the same host key signed by the retired
+		// host CA key, with a serial above the latest; it becomes the
+		// latest, but a host agent refuses a certificate of a retired key,
+		// so the next request gets one of the new key at once, and the one
+		// after it waits out that certificate's window (03-13).
+		hf := newHostFixture(t, 90)
+		old := hf.hostCA
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.hostCAChange()
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(5 * time.Second)
+		hf.carryOld(old, 2)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantFail(t, "host_cert_recent")
+	})
+	t.Run("carried_draining_key_cert_keeps_window_fails", func(t *testing.T) {
+		// After a switch of the host CA, a recovery carries a certificate
+		// of the host key signed by the draining key, which a host agent
+		// still accepts: it keeps its window against the new key (03-13).
+		hf := newHostFixture(t, 90)
+		old := hf.hostCA
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.hostSwitch()
+		hf.advance(5 * time.Second)
+		hf.carryOld(old, 3)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantFail(t, "host_cert_recent")
+	})
+	t.Run("carried_draining_key_cert_past_end_lifts_window_passes", func(t *testing.T) {
+		// The same carried certificate of the draining key, carried 10 s
+		// before the draining end: a request 5 s after that end, inside the
+		// carried certificate's window, gets a certificate of the new key,
+		// because at that second a host agent no longer trusts the draining
+		// key (03-13).
+		hf := newHostFixture(t, 90)
+		old := hf.hostCA
+		tu := hf.hostSwitch()
+		hf.advance(time.Duration((tu-10)*1e6-hf.micros) * time.Microsecond) //nolint:gosec // G115: a test time
+		hf.carryOld(old, 3)
+		hf.wantPass(t)
+		hf.advance(15 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+	})
+	t.Run("carried_then_issued_then_switch_lifts_once", func(t *testing.T) {
+		// A recovery carries a certificate of the host key signed by the
+		// active host CA key; 40 s later, past its window, a host_issue
+		// issues one, which replaces it as the latest; after a switch of
+		// the host CA the next request gets a certificate of the new key
+		// at once, though the old key still drains, and the one after it
+		// waits out that certificate's window (03-13).
+		hf := newHostFixture(t, 90)
+		hf.carryOld(hf.hostCA, 1)
+		hf.advance(40 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.hostSwitch()
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
 		hf.addHost(hf.key, nil, nil, nil)
 		hf.wantFail(t, "host_cert_recent")
 	})
@@ -4750,6 +4922,32 @@ func initFixture(t testing.TB, root ssh.Signer) (*fixture, docs) {
 	g := f.signDocs(f.genesis(), f.policy(), f.root)
 	f.addBundle(g)
 	return f, g
+}
+
+// emergencyLog is a log that starts as a signer's does, a ca_init entry with the fixture's keys and then the genesis bundle_install, under a genesis bundle that names auditInstallationID, so that a revoke entry reaches its target checks and an active CA entry needs a logged generation (03-13).
+func emergencyLog(t testing.TB) (*revokeFixture, docs) {
+	t.Helper()
+	f := newBareFixture(t, "ed25519")
+	f.add(tlog.KindCAInit, f.caInitBody())
+	g := f.genesis()
+	g.InstallationID = auditInstallationID
+	d := f.signDocs(g, f.policy(), f.root)
+	f.addBundle(d)
+	return &revokeFixture{fixture: f}, d
+}
+
+// noInitLog is emergencyLog without the ca_init entry: its first entry is
+// the genesis bundle_install, under a genesis bundle that names
+// auditInstallationID, so that a revoke entry reaches its target checks
+// (03-13).
+func noInitLog(t testing.TB) (*revokeFixture, docs) {
+	t.Helper()
+	f := newBareFixture(t, "ed25519")
+	g := f.genesis()
+	g.InstallationID = auditInstallationID
+	d := f.signDocs(g, f.policy(), f.root)
+	f.addBundle(d)
+	return &revokeFixture{fixture: f}, d
 }
 
 // withNext returns an edit that adds generation gen of the user CA with key
@@ -5494,4 +5692,216 @@ func mustBundle(t testing.TB, d docs) *trust.Bundle {
 // installBody is the bundle_install body of d (03-12e).
 func installBody(d docs) *tlog.BundleInstallBody {
 	return &tlog.BundleInstallBody{BundleVersion: d.version, Bundle: d.bundle, BundleSigs: d.bundleSigs, Policy: d.policy, PolicySigs: d.policySigs}
+}
+
+// userEmergency is the edit of the user emergency (03-13): on a clone of
+// the CA list, the user entry of generation 1 becomes retired and a user
+// entry of generation 2 with key k, active, custody agent, follows it.
+func userEmergency(k ssh.PublicKey) func(*trust.Bundle) {
+	return func(b *trust.Bundle) {
+		b.CAs = slices.Clone(b.CAs)
+		at := slices.IndexFunc(b.CAs, func(c trust.CAEntry) bool { return c.Role == trust.RoleUser && c.Generation == 1 })
+		b.CAs[at].State = "retired"
+		e := trust.CAEntry{Role: trust.RoleUser, Key: trust.FormatKey(k), Alg: k.Type(), Custody: "agent", State: "active", Generation: 2}
+		b.CAs = slices.Insert(b.CAs, at+1, e)
+	}
+}
+
+// TestVerifyEmergency (03-13): audit verify accepts an emergency install
+// whose new active key is a logged generation and refuses one whose key
+// the log never recorded, with or without a ca_init entry; it accepts a key
+// revocation of a retired or draining CA key, and of a logged generation
+// the bundle names retired, and refuses one of an active or next CA key
+// and of a logged generation no bundle names retired or draining, as the
+// signer does (krl.UnrevocableKeys); a retired CA key is still refused as a
+// machine or probe key (krl.InstallationKeys); and a ca_generation whose key
+// an earlier revoke entry revoked by key is refused (rotation_key_revoked),
+// while one of another key verifies.
+func TestVerifyEmergency(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	verified := func(t *testing.T, f *fixture, version uint64) {
+		t.Helper()
+		rep, err := f.verify(join(f.lines()), nil)
+		if err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		if rep.BundleVersion != version {
+			t.Fatalf("the report names bundle version %d, want %d", rep.BundleVersion, version)
+		}
+	}
+	// refusal requires Verify to refuse f's log with an error holding every
+	// one of want, and returns it; refusedWith drops it.
+	refusal := func(t *testing.T, f *fixture, want ...string) error {
+		t.Helper()
+		_, err := f.verify(join(f.lines()), nil)
+		if err == nil {
+			t.Fatalf("Verify accepted the log, want a refusal holding %q", want)
+		}
+		for _, w := range want {
+			if !strings.Contains(err.Error(), w) {
+				t.Fatalf("Verify: %v, want it to hold %q", err, w)
+			}
+		}
+		return err
+	}
+	refusedWith := func(t *testing.T, f *fixture, want ...string) {
+		t.Helper()
+		_ = refusal(t, f, want...)
+	}
+	// freshInstall is emergencyLog with generation 2 of the user CA, key k,
+	// logged and the user emergency installed as v2.
+	freshInstall := func(t *testing.T, k ssh.PublicKey) *revokeFixture {
+		t.Helper()
+		rf, d := emergencyLog(t)
+		f := rf.fixture
+		f.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, k))
+		f.addBundle(f.signDocs(f.successor(d, userEmergency(k)), f.policy(), f.root))
+		return rf
+	}
+	revokeKey := func(rf *revokeFixture, k []byte) {
+		rf.t.Helper()
+		rf.revoke(&wire.RevokeRequest{Target: wire.TargetKey, Key: k}, []tlog.RevokedEntry{{Kind: tlog.RevokedKey, Key: k}}, nil)
+	}
+	publish := func(rf *revokeFixture, bundle uint64) {
+		rf.t.Helper()
+		rf.publish(func(o *publishOpts) { o.bundle = bundle })
+	}
+	t.Run("fresh_install_verifies", func(t *testing.T) {
+		rf := freshInstall(t, newSigner(t, "ed25519").PublicKey())
+		verified(t, rf.fixture, 2)
+	})
+	t.Run("fresh_unlogged_refused", func(t *testing.T) {
+		rf, d := emergencyLog(t)
+		f := rf.fixture
+		f.addBundle(f.signDocs(f.successor(d, userEmergency(newSigner(t, "ed25519").PublicKey())), f.policy(), f.root))
+		refusedWith(t, f, "its active CA entry user (generation 2", "is no generation the log records")
+	})
+	t.Run("fresh_unlogged_no_ca_init_refused", func(t *testing.T) {
+		rf, d := noInitLog(t)
+		f := rf.fixture
+		f.addBundle(f.signDocs(f.successor(d, userEmergency(newSigner(t, "ed25519").PublicKey())), f.policy(), f.root))
+		refusedWith(t, f, "its active CA entry user (generation 2", "is no generation the log records")
+	})
+	t.Run("no_ca_init_generation_one_verifies", func(t *testing.T) {
+		rf, d := noInitLog(t)
+		rf.addNext(d, 2)
+		verified(t, rf.fixture, 2)
+	})
+	// revokedMadeActive revokes a fresh key by key, publishes the KRL and
+	// installs the user emergency that makes that key active with no
+	// ca_generation of it; the install is refused, with or without a
+	// ca_init entry, because the active entry is above generation 1 and no
+	// generation the log records.
+	revokedMadeActive := func(t *testing.T, rf *revokeFixture, d docs) {
+		t.Helper()
+		f := rf.fixture
+		k := newSigner(t, "ed25519").PublicKey()
+		revokeKey(rf, k.Marshal())
+		publish(rf, 1)
+		f.addBundle(f.signDocs(f.successor(d, userEmergency(k)), f.policy(), f.root))
+		refusedWith(t, f, "its active CA entry user (generation 2", "is no generation the log records")
+	}
+	t.Run("revoked_key_made_active_no_ca_init_refused", func(t *testing.T) {
+		rf, d := noInitLog(t)
+		revokedMadeActive(t, rf, d)
+	})
+	t.Run("revoked_key_made_active_refused", func(t *testing.T) {
+		rf, d := emergencyLog(t)
+		revokedMadeActive(t, rf, d)
+	})
+	t.Run("revoke_retired_ca_key_verifies", func(t *testing.T) {
+		rf := freshInstall(t, newSigner(t, "ed25519").PublicKey())
+		revokeKey(rf, rf.ca.PublicKey().Marshal())
+		publish(rf, 2)
+		verified(t, rf.fixture, 2)
+	})
+	t.Run("revoke_new_active_key_refused", func(t *testing.T) {
+		k := newSigner(t, "ed25519").PublicKey()
+		rf := freshInstall(t, k)
+		revokeKey(rf, k.Marshal())
+		publish(rf, 2)
+		refusedWith(t, rf.fixture, "key_is_ca_of_this_installation")
+	})
+	t.Run("revoke_draining_ca_key_verifies", func(t *testing.T) {
+		f, v2, c := switchLogWith(t, now, nil, auditInstallationID)
+		rf := &revokeFixture{fixture: f}
+		rf.addBundle(rf.switchBundle(v2, c.ValidBefore+300))
+		revokeKey(rf, rf.ca.PublicKey().Marshal())
+		publish(rf, 3)
+		verified(t, rf.fixture, 3)
+	})
+	t.Run("revoke_prepared_key_refused", func(t *testing.T) {
+		rf, _ := emergencyLog(t)
+		p := newSigner(t, "ed25519").PublicKey()
+		rf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, p))
+		revokeKey(rf, p.Marshal())
+		publish(rf, 1)
+		refusedWith(t, rf.fixture, "key_is_ca_of_this_installation", "logged CA key generation")
+	})
+	t.Run("revoke_prepared_key_named_retired_verifies", func(t *testing.T) {
+		rf, d := emergencyLog(t)
+		f := rf.fixture
+		v2 := f.addNext(d, 2)
+		v3 := mustBundle(t, v2)
+		v3.Version, v3.Prev = 3, trust.SHA256Hex(v2.bundle)
+		v3.CAs = slices.Clone(v3.CAs)
+		at := slices.IndexFunc(v3.CAs, func(c trust.CAEntry) bool { return c.Role == trust.RoleUser && c.State == "next" })
+		v3.CAs[at].State = "retired"
+		p, err := trust.ParseKey(v3.CAs[at].Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.addBundle(f.signDocs(v3, f.policy(), f.root))
+		revokeKey(rf, p.Marshal())
+		publish(rf, 3)
+		verified(t, f, 3)
+	})
+	t.Run("revoke_next_ca_key_refused", func(t *testing.T) {
+		rf, d := emergencyLog(t)
+		v2 := rf.addNext(d, 2)
+		b := mustBundle(t, v2)
+		p, err := trust.ParseKey(b.CAs[slices.IndexFunc(b.CAs, func(c trust.CAEntry) bool { return c.Role == trust.RoleUser && c.State == "next" })].Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revokeKey(rf, p.Marshal())
+		publish(rf, 2)
+		refusedWith(t, rf.fixture, "key_is_ca_of_this_installation")
+	})
+	t.Run("retired_ca_key_machine_refused", func(t *testing.T) {
+		mf := newMachineFixture(t)
+		k := newSigner(t, "ed25519").PublicKey()
+		mf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, k))
+		mf.installSuccessor(userEmergency(k))
+		mf.machines = append(mf.machines, directory.Machine{Name: "olduser", Key: trust.FormatKey(mf.ca.PublicKey()), Roles: []string{"deploy"},
+			MaxTTLSeconds: 3600, Status: directory.StatusActive})
+		mf.publish()
+		mf.addMachine(mf.ca, nil, nil, nil)
+		mf.wantFail(t, "machine_key_unusable")
+	})
+	t.Run("retired_ca_key_probe_refused", func(t *testing.T) {
+		pf := newProbeFixture(t)
+		k := newSigner(t, "ed25519").PublicKey()
+		pf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, k))
+		pf.installSuccessor(userEmergency(k))
+		pf.addProbe(pf.key, false, func(p *probeIssue) { p.req.ProbeKey, p.probePoPKey = pf.ca.PublicKey().Marshal(), pf.ca }, nil, nil)
+		pf.wantFail(t, "probe_key_unusable")
+	})
+	t.Run("prepare_revoked_key_refused", func(t *testing.T) {
+		// K is no key of the installation and no logged generation, so the
+		// revocation verifies; the generation of K logged after it does not.
+		rf, _ := emergencyLog(t)
+		k := newSigner(t, "ed25519").PublicKey()
+		revokeKey(rf, k.Marshal())
+		publish(rf, 1)
+		rf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, k))
+		refusedWith(t, rf.fixture, "rotation_key_revoked")
+	})
+	t.Run("prepare_other_key_verifies", func(t *testing.T) {
+		rf, _ := emergencyLog(t)
+		revokeKey(rf, newSigner(t, "ed25519").PublicKey().Marshal())
+		publish(rf, 1)
+		rf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, newSigner(t, "ed25519").PublicKey()))
+		verified(t, rf.fixture, 1)
+	})
 }

@@ -445,7 +445,7 @@ names the old key, and the ceremony and the rest of the rotation are in
 
 The refusals, by name, and what to do:
 
-- `rotation_role_not_supported`: the ops and log keys rotate in 03-13.
+- `rotation_role_not_supported`: the log key rotates in 03-13b and the ops key in 03-13c.
 - `rotation_not_supported_on_backend`: the stored backend name is not one
   that rotates (agent, software, tpm and piv rotate).
 - `piv_no_free_slot`: every generation slot from 0x87 to 0x95 is recorded
@@ -453,6 +453,9 @@ The refusals, by name, and what to do:
   changes custody, so this card rotates no further.
 - `rotation_custody_mismatch`: the new key's custody is not the one the
   role's first generation records; a rotation never changes custody.
+- `rotation_key_revoked`: the KRL already revokes the new key by key, so
+  every certificate it signed would be refused once it is active; nothing
+  was recorded. Prepare another key.
 - a key equal to a stored generation of any role, to a root of any bundle
   the log records (a rotated-out root included), to a key of the
   installed bundle or to an admin of the installed policy: select another
@@ -493,7 +496,7 @@ first slot in 0x87 to 0x95 that no generation row records, and prints
 that slot after `prepare file:` as `location: <slot>` (`location: 87` for
 the first rotation): write that line into the transcript beside the
 fingerprint. The 15 slots are shared by every role's later generations,
-the ops and log keys from 03-13 included, and a slot is never reused,
+the log and ops keys from 03-13b and 03-13c included, and a slot is never reused,
 even after retire-key emptied or overwrote it; with none left, prepare
 refuses `piv_no_free_slot`. A key in the next slot that no generation row
 records (a lost prepare, a `signer.db` restored from before a prepare, or
@@ -1687,11 +1690,11 @@ structurally (see the warning above).
      document, or an import that does not verify under the restored bundle
      and its installation ID. Check that `server-krl.json` is the file
      the capture block kept. If it is, escalate. An import signed under
-     another ops key is possible only after 03-13 rotates the ops key, and
+     another ops key is possible only after 03-13c rotates the ops key, and
      a certificate that only a lost bundle's CA generation names
      (`recovery_certificate_invalid`) is possible only after a CA rotation
      has installed a bundle that the restored database lacks. The
-     lost-bundle and lost-generation cases are 03-13's, with a scoped
+     lost-bundle and lost-generation cases are 03-13d's, with a scoped
      exception to the restore marker; a lost installation ID is
      the remedy of `recovery_installation_not_pinned` above
      (`--installation-id`), not a re-init (UNVERIFIED).
@@ -1934,7 +1937,7 @@ structurally (see the warning above).
      (UNVERIFIED: no test replays a lost bundle.) If `install-bundle`
      refuses that bundle with `no stored generation`, stop: the bundle
      names a CA key generation that the restored database lacks (a lost
-     generation, which is 03-13's case), this restore has not run to its
+     generation, which is 03-13d's case), this restore has not run to its
      end, and a key file or a PIV slot key that no generation row names is
      kept, not destroyed.
    - **A lost `directory_install`:** write it back as a proposal from the
@@ -2357,6 +2360,6 @@ generation's key and is not deleted.
 
 If the ceremony media lacks the switch bundle (a lost switch bundle), or
 the restored database lacks a generation row of a key the newest bundle
-names (a lost generation), stop: those cases are 03-13's. (Run in CI:
+names (a lost generation), stop: those cases are 03-13d's. (Run in CI:
 TestRestoredPreSwitchSignerCannotIssue and TestRecoveryOpensNoCAKey.
 UNVERIFIED on a real signer host.)

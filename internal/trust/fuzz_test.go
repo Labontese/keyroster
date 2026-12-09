@@ -102,7 +102,9 @@ func caFuzzGens(mask byte, last uint32, limit int) []uint32 {
 // bytes can name, when the role has no next entry; one next entry aborted;
 // the switch, 03-12e: the next entry made active and the active entry
 // draining until one of switchEnds of the role, the ends the bytes can
-// name that are at or above the role's floor) and reports whether next's
+// name that are at or above the role's floor; the emergency, 03-13: the
+// active entry and every other entry retired, and the next entry made
+// active or one new entry added as active) and reports whether next's
 // lists are among them, with the keys added across roles distinct.
 func caFuzzModel(prev, next [3][]CAEntry, pool []string, prevHeld map[string]bool, switchEnds [3][]string) bool {
 	var added []string
@@ -145,6 +147,35 @@ func caFuzzModel(prev, next [3][]CAEntry, pool []string, prevHeld map[string]boo
 				l[pn].State = "active"
 				l[pa].State, l[pa].TrustedUntil = "draining", end
 				legal = append(legal, l)
+			}
+		}
+		// The emergency (03-13): every entry of the role retired (a
+		// draining one without its trusted_until), then (a) the next
+		// entry made active, or (b) one new entry added as active, under
+		// the same conditions as an addition's key, generation and
+		// custody.
+		if pa >= 0 {
+			retiredAll := func() []CAEntry {
+				l := slices.Clone(prev[r])
+				for i := range l {
+					l[i].State, l[i].TrustedUntil = "retired", ""
+				}
+				return l
+			}
+			if pn >= 0 {
+				l := retiredAll()
+				l[pn].State = "active"
+				legal = append(legal, l)
+			}
+			for _, k := range pool {
+				if prevHeld[k] {
+					continue
+				}
+				for g := maxGen + 1; g <= 8; g++ {
+					for _, custody := range []string{"vtpm", "software"} {
+						legal = append(legal, append(retiredAll(), CAEntry{Role: caRoles[r], Key: k, Alg: ssh.KeyAlgoECDSA256, Custody: custody, State: "active", Generation: g}))
+					}
+				}
 			}
 		}
 		found := false
@@ -250,6 +281,11 @@ func FuzzCATransitions(f *testing.F) {
 	switchUser := func(e byte) []byte { return []byte{3, 0, e, 1, 0, 3} }
 	f.Add(seed(prevRole(0, [3]byte{2, 1, 3}), prevRole(1), prevRole(2), switchUser(0), nextRole(0, 1), nextRole(0, 2))) // switch one second short
 	f.Add(seed(prevRole(0, [3]byte{2, 1, 3}), prevRole(1), prevRole(2), switchUser(1), nextRole(0, 1), nextRole(0, 2))) // switch at the floor
+
+	// The emergency of the user role (03-13): g1 (key 0) retired, then g2
+	// active, the next key (key 3) or a fresh one (key 7).
+	f.Add(seed(prevRole(0, [3]byte{2, 1, 3}), prevRole(1), prevRole(2), nextRole(2, 0, [3]byte{2, 0, 3}), nextRole(0, 1), nextRole(0, 2))) // emergency, the next key promoted
+	f.Add(seed(plain, nextRole(2, 0, [3]byte{2, 0, 7}), nextRole(0, 1), nextRole(0, 2)))                                                   // emergency, a fresh key
 	f.Fuzz(func(t *testing.T, data []byte) {
 		in := &caFuzzInput{data: data}
 		held := map[string]bool{}

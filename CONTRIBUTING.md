@@ -60,7 +60,7 @@ git config gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe
 
 ## Required checks
 
-The `main-integrity` ruleset requires these 30 checks. Each name is a job
+The `main-integrity` ruleset requires these 32 checks. Each name is a job
 name (with its matrix value) in one of the workflows under
 `.github/workflows/`:
 
@@ -81,6 +81,8 @@ name (with its matrix value) in one of the workflows under
 | `e2e-probe (10.5p1)` | `e2e.yml` | the same probe certificate tests against the OpenSSH 10.5p1 build |
 | `e2e-rotation (9.5p1)` | `e2e.yml` | the CA rotation end-to-end tests (`TestCANextAndAbort`, `TestCARotationNoFailedLogin` and `TestHostCARotation`, build tags `e2e e2erotation`) against the OpenSSH 9.5p1 build: a root ceremony adds a next user CA, an agent host trusts it, and an abort withdraws it; the second runs a CA switch, the drain and the host's drop with a certificate login every second that never fails; the third switches the host CA and shows that a client that refreshed keeps reaching the host across the host's renewal while a client that did not is refused after it, and that a client whose file `keyroster machine renew` refreshed keeps reaching it too; the main `e2e` lanes do not run them |
 | `e2e-rotation (10.5p1)` | `e2e.yml` | the same three tests against the OpenSSH 10.5p1 build |
+| `e2e-keyrotation (9.5p1)` | `e2e.yml` | the key-rotation end-to-end tests (`TestEmergencyCARotation`, build tags `e2e e2ekeyrotation`) against the OpenSSH 9.5p1 build: a compromised user CA key is replaced in one root ceremony, by a prepared key and by the next key, an agent host stops trusting it after one intermediate step, and its key, revoked by key, is refused by a host that kept the old bundle |
+| `e2e-keyrotation (10.5p1)` | `e2e.yml` | the same test against the OpenSSH 10.5p1 build |
 | `e2e-distro (debian:12)` | `e2e-distro.yml` | `test/distro/run.sh` in the Debian 12 image (pinned by digest): keyroster-agent against the distribution's own OpenSSH server, run as root in the container |
 | `e2e-distro (debian:13)` | `e2e-distro.yml` | `test/distro/run.sh` in the Debian 13 image (pinned by digest): keyroster-agent against the distribution's own OpenSSH server, run as root in the container |
 | `e2e-distro (ubuntu:24.04)` | `e2e-distro.yml` | `test/distro/run.sh` in the Ubuntu 24.04 image (pinned by digest): keyroster-agent against the distribution's own OpenSSH server, run as root in the container |

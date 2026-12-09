@@ -386,9 +386,28 @@ func runRevokeKey(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	_, _ = fmt.Fprintf(stdout, "The server reports key %s revoked: KRL v%d published (log entries %d, %d).\n",
 		fp, c.ans.KRLVersion, c.ans.RevokeLeaf, c.ans.PublishLeaf)
 	printConfirmed(stdout, c, "key "+fp+" as an explicit key, so it revokes that key plain and in every certificate for it")
+	if ca, ok := revocableCAEntry(r.bundle, key); ok {
+		_, _ = fmt.Fprintf(stdout, "This is the %s CA key of generation %d, %s in trust bundle v%d: every certificate it signed is refused, valid ones too, wherever this KRL is applied; the key takes one of the KRL's %d explicit-key slots for good.\n",
+			ca.Role, ca.Generation, ca.State, r.bundle.Version, krl.MaxRevokedKeys)
+	}
 	_, _ = fmt.Fprintln(stdout, "sshd refuses the key once its host's keyroster agent applies this KRL. "+
 		"As a host key, it is refused only by SSH clients whose RevokedHostKeys file holds this KRL.")
 	return nil
+}
+
+// revocableCAEntry returns the CA entry of b, the verified bundle in
+// force, whose key is key (SSH wire encoding) when that entry is retired
+// or draining: a CA key the signer revokes by key (03-13).
+func revocableCAEntry(b *trust.Bundle, key []byte) (trust.CAEntry, bool) {
+	for _, ca := range b.CAs {
+		if ca.State != "retired" && ca.State != "draining" {
+			continue
+		}
+		if pub, err := trust.ParseKey(ca.Key); err == nil && string(pub.Marshal()) == string(key) {
+			return ca, true
+		}
+	}
+	return trust.CAEntry{}, false
 }
 
 // readRevokeKey reads the one public key of file (authorized_keys
@@ -1107,8 +1126,8 @@ var revokeRefusals = map[string]string{
 		"Check the key ID and --ca; a certificate this signer did not issue is revoked by its key (keyroster revoke key FILE)",
 	"explicit_key_cap_reached": "the KRL holds as many explicit keys as it may (explicit_key_cap_reached: 1000 keys or 1 MiB, and they never leave it); nothing was revoked. " +
 		"Revoke the key's certificates by serial or key ID instead and remove the key from authorized_keys by hand; see docs/runbooks/revoke.md",
-	"key_is_ca_of_this_installation": "the key is a key of this installation's trust bundle (a CA, ops, log or root key), which is never revoked as a key; nothing was revoked. " +
-		"A compromised CA key is replaced by the emergency CA rotation (03-13)",
+	"key_is_ca_of_this_installation": "the key is an active or next CA key, or the ops, log or root key, of this installation's trust bundle, or a CA key prepared on the signer that the bundle does not name retired or draining; such a key is never revoked as a key, and nothing was revoked. " +
+		"A compromised active CA key is first replaced by an emergency CA replacement (docs/runbooks/ca-rotation.md, \"Emergency: a CA key is compromised\"), which retires it; a retired or draining CA key can then be revoked as a key",
 	"subject_kind_unsupported": "this signer does not revoke this kind of subject (subject_kind_unsupported): it is older than this CLI; " +
 		"machine subjects need a signer with machine certificates. Upgrade keyroster-signer, then keyroster-server; nothing was revoked by that request",
 	"subject_reserved": "the signer refuses a subject revocation of a probe. name (subject_reserved); nothing was revoked",

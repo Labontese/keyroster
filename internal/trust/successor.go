@@ -11,7 +11,8 @@ import (
 // SuccessorOptions are what a successor changes or sets, beside the version,
 // prev and the online keys that BuildSuccessor derives from the bundle in
 // force. Later plans add their fields here instead of cutting the signature
-// of BuildSuccessor again (03-13, 03-14; 03-12b).
+// of BuildSuccessor again (03-13 added CAEmergency; 03-13b and 03-13c add
+// the log and ops keys; 03-12b).
 type SuccessorOptions struct {
 	// Roots at Threshold are the successor's root set.
 	Roots     []RootKey
@@ -33,6 +34,18 @@ type SuccessorOptions struct {
 	// adds to the floor of its trusted_until (03-12e).
 	CASwitch       []string
 	DrainAllowance time.Duration
+	// CAEmergency are the emergency replacements of compromised CA keys,
+	// one per role (03-13).
+	CAEmergency []CAEmergency
+}
+
+// CAEmergency is the emergency replacement of role's active CA key in one
+// root ceremony (03-13). Fresh nil promotes the role's next entry;
+// otherwise Fresh, a next entry as a prepare file gives it, becomes the
+// active entry.
+type CAEmergency struct {
+	Role  string
+	Fresh *CAEntry
 }
 
 // CARef names one CA entry of a bundle by role and generation (03-12b).
@@ -58,7 +71,13 @@ type CARef struct {
 // (the switch, 03-12e). The allowance must be a whole number of seconds
 // from 0 to MaxDrainAllowance, and a role of o.CASwitch must be user, host
 // or machine, named once and in no o.CANext entry or o.CARetire reference
-// (ErrInvalid).
+// (ErrInvalid). Each o.CAEmergency, last, retires the role's active entry
+// and every other entry of the role (a draining one without its
+// trusted_until) and makes the role's next entry active, or, when Fresh is
+// set, inserts Fresh as the active entry in generation order (the
+// emergency, 03-13); its role must be named once, in no other CA change, and
+// have a next entry to promote, and Fresh must be of the role and of a
+// generation the role does not have.
 //
 // The result satisfies every rule of VerifySuccessor that does not involve
 // a signature (checkSuccessorChain, which the two share), and is refused
@@ -69,6 +88,9 @@ type CARef struct {
 func BuildSuccessor(prev *Bundle, prevCanonical, prevPolicy []byte, o SuccessorOptions) (*Bundle, error) {
 	if prev == nil {
 		return nil, fmt.Errorf("%w: no previous bundle", ErrVersionChain)
+	}
+	if err := checkEmergencies(prev, o); err != nil {
+		return nil, err
 	}
 	next := &Bundle{
 		Version:        prev.Version + 1,
@@ -98,6 +120,24 @@ func BuildSuccessor(prev *Bundle, prevCanonical, prevPolicy []byte, o SuccessorO
 		}
 		next.CAs[i].State = "retired"
 	}
+	for _, em := range o.CAEmergency {
+		promote := roleEntry(next.CAs, em.Role, "next")
+		for i := range next.CAs {
+			if next.CAs[i].Role == em.Role {
+				next.CAs[i].State, next.CAs[i].TrustedUntil = "retired", ""
+			}
+		}
+		if em.Fresh == nil {
+			// checkEmergencies refused a role with no next entry.
+			if promote >= 0 {
+				next.CAs[promote].State = "active"
+			}
+			continue
+		}
+		fresh := *em.Fresh
+		fresh.State = "active"
+		next.CAs = insertCA(next.CAs, fresh)
+	}
 	// Structure first, as VerifySuccessor parses next before the chain
 	// check; then the chain rule the verifier enforces.
 	if err := next.Validate(); err != nil {
@@ -110,6 +150,33 @@ func BuildSuccessor(prev *Bundle, prevCanonical, prevPolicy []byte, o SuccessorO
 		return nil, err
 	}
 	return next, nil
+}
+
+// checkEmergencies refuses the misuses of o.CAEmergency before anything is
+// built (03-13): a role named twice, a role also changed by o.CANext,
+// o.CARetire or o.CASwitch, a promotion when prev has no next entry of the
+// role, and a Fresh entry of another role or of a generation the role
+// already has in prev.
+func checkEmergencies(prev *Bundle, o SuccessorOptions) error {
+	for i, em := range o.CAEmergency {
+		role := em.Role
+		other := slices.ContainsFunc(o.CANext, func(e CAEntry) bool { return e.Role == role }) ||
+			slices.ContainsFunc(o.CARetire, func(r CARef) bool { return r.Role == role }) ||
+			slices.Contains(o.CASwitch, role)
+		switch {
+		case slices.ContainsFunc(o.CAEmergency[:i], func(e CAEmergency) bool { return e.Role == role }):
+			return fmt.Errorf("%w: CA emergency %s: the role is named twice", ErrInvalid, role)
+		case other:
+			return fmt.Errorf("%w: CA emergency %s: the role is also changed by another CA change in this successor", ErrInvalid, role)
+		case em.Fresh == nil && roleEntry(prev.CAs, role, "next") < 0:
+			return fmt.Errorf("%w: CA emergency %s: the role has no next entry to promote", ErrVersionChain, role)
+		case em.Fresh != nil && em.Fresh.Role != role:
+			return fmt.Errorf("%w: CA emergency %s: the new key is for role %s", ErrInvalid, role, em.Fresh.Role)
+		case em.Fresh != nil && slices.ContainsFunc(prev.CAs, func(c CAEntry) bool { return c.Role == role && c.Generation == em.Fresh.Generation }):
+			return fmt.Errorf("%w: CA emergency %s: generation %d is already the role's; to promote the next key use --ca-emergency %s", ErrInvalid, role, em.Fresh.Generation, role)
+		}
+	}
+	return nil
 }
 
 // applySwitch applies the switch of every role of o.CASwitch to next, a

@@ -424,8 +424,9 @@ func RoleCAKeys(b *trust.Bundle, role string) ([][]byte, error) {
 // each CA key in any state, the ops key, the log key and each root key.
 // None of them may be revoked as an explicit key through a revoke request
 // (key_is_ca_of_this_installation): an explicit-key entry on a CA key
-// refuses every certificate it signed, so CA-key revocation is the
-// emergency rotation path instead (03-13).
+// refuses every certificate it signed, so only a retired or draining CA
+// key may be revoked by key, through UnrevocableKeys (03-13);
+// InstallationKeys stays the set a machine or probe key must not equal.
 func InstallationKeys(b *trust.Bundle) (map[string]bool, error) {
 	if b == nil {
 		return nil, errors.New("krl: no trust bundle")
@@ -453,6 +454,67 @@ func InstallationKeys(b *trust.Bundle) (map[string]bool, error) {
 	for _, r := range b.Root.Keys {
 		if err := add("root", r.Key); err != nil {
 			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// UnrevocableKeys returns the SSH wire encodings of the keys that a revoke
+// request may never name as an explicit key
+// (key_is_ca_of_this_installation): each active or next CA key of b, the
+// ops key, the log key, each root key, and each key of stored (the CA key
+// generations the signer stores or the log records) that b does not name
+// as a retired or draining CA entry, such as a prepared key that no
+// ceremony installed. A retired or draining CA key may be revoked by key
+// (03-13): its explicit-key entry refuses every certificate it signed
+// wherever the KRL is applied, which is the point once the key is
+// compromised. A prepared key may not: revoked before its ceremony, it
+// would make every host that applies the KRL refuse all its certificates
+// once it is active.
+func UnrevocableKeys(b *trust.Bundle, stored [][]byte) (map[string]bool, error) {
+	if b == nil {
+		return nil, errors.New("krl: no trust bundle")
+	}
+	out := map[string]bool{}
+	keep := func(what, key string) error {
+		pub, err := trust.ParseKey(key)
+		if err != nil {
+			return fmt.Errorf("krl: %s key: %w", what, err)
+		}
+		out[string(pub.Marshal())] = true
+		return nil
+	}
+	// revocable are the wire encodings of b's retired and draining CA
+	// keys, the only CA keys a stored key may equal and still be revoked.
+	revocable := map[string]bool{}
+	for _, ca := range b.CAs {
+		if ca.State == "active" || ca.State == "next" {
+			if err := keep(ca.Role+" CA", ca.Key); err != nil {
+				return nil, err
+			}
+		}
+		if ca.State == "retired" || ca.State == "draining" {
+			pub, err := trust.ParseKey(ca.Key)
+			if err != nil {
+				return nil, fmt.Errorf("krl: %s CA key: %w", ca.Role, err)
+			}
+			revocable[string(pub.Marshal())] = true
+		}
+	}
+	if err := keep("ops", b.OpsKey.Key); err != nil {
+		return nil, err
+	}
+	if err := keep("log", b.Log.Key); err != nil {
+		return nil, err
+	}
+	for _, rk := range b.Root.Keys {
+		if err := keep("root", rk.Key); err != nil {
+			return nil, err
+		}
+	}
+	for _, k := range stored {
+		if !revocable[string(k)] {
+			out[string(k)] = true
 		}
 	}
 	return out, nil

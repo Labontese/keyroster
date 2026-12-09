@@ -208,6 +208,40 @@ func TestOracleSSHKeygenKRL(t *testing.T) {
 	}
 }
 
+// TestOracleCAKeyRevoked (03-13): a KRL from keyroster's encoder whose
+// explicit-key section holds a CA key makes ssh-keygen -Q report a
+// certificate signed by that CA as REVOKED, while a certificate of another
+// CA and the plain user key of the revoked CA's certificate stay ok: an
+// explicit-key entry on a retired CA key refuses its certificates
+// wherever the KRL is applied.
+func TestOracleCAKeyRevoked(t *testing.T) {
+	keygen := oracleKeygen(t)
+	dir := t.TempDir()
+	revokedFile, revokedCA := oracleCA(t, dir, 0x50)
+	otherFile, _ := oracleCA(t, dir, 0x70)
+	data, err := Encode(Set{Keys: []ssh.PublicKey{revokedCA}}, 1, testTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	krlFile := filepath.Join(dir, "revoked.krl")
+	if err := os.WriteFile(krlFile, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ofRevoked := issueOracleCert(t, keygen, dir, revokedFile, 5, 0)
+	ofOther := issueOracleCert(t, keygen, dir, otherFile, 5, 1)
+	plain := strings.TrimSuffix(ofRevoked, "-cert.pub") + ".pub"
+	want := map[string]bool{ofRevoked: true, ofOther: false, plain: false}
+	got := queryMany(t, keygen, krlFile, []string{ofRevoked, ofOther, plain})
+	for f, w := range want {
+		if got[f] != w {
+			t.Errorf("%s: ssh-keygen -Q says revoked=%v, want %v", filepath.Base(f), got[f], w)
+		}
+	}
+	if listing := run(t, keygen, "-Q", "-l", "-f", krlFile); !strings.Contains(listing, ssh.FingerprintSHA256(revokedCA)) {
+		t.Errorf("ssh-keygen -Q -l does not list the CA key %s:\n%s", ssh.FingerprintSHA256(revokedCA), listing)
+	}
+}
+
 // oracleSigner is the CA key with seed first as an ssh.Signer.
 func oracleSigner(t *testing.T, first byte) ssh.Signer {
 	t.Helper()

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -990,4 +991,45 @@ func TestCAGenerationTables(t *testing.T) {
 			t.Fatalf("second read: %v; want the six rows", err)
 		}
 	})
+}
+
+// TestCAGenerationsTx (03-13): CAGenerationsTx reads the generation rows
+// of its own transaction, a row inserted in it before the commit included;
+// after a rollback CAGenerations no longer finds that row.
+func TestCAGenerationsTx(t *testing.T) {
+	ctx := context.Background()
+	d, _ := openTemp(t)
+	if err := d.WithTx(ctx, func(tx *sql.Tx) error { return d.SaveCAKeys(tx, genKeys()) }); err != nil {
+		t.Fatal(err)
+	}
+	g := CAGeneration{Role: "user", Generation: 2, PublicKey: []byte{'n', 7}, Alg: "ssh-ed25519", Custody: "software", CreatedAtMicros: 1}
+	errRollback := errors.New("roll back")
+	var inTx []CAGeneration
+	var readErr error
+	err := d.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := d.InsertCAGenerationTx(tx, g); err != nil {
+			return err
+		}
+		inTx, readErr = d.CAGenerationsTx(ctx, tx)
+		return errRollback
+	})
+	if !errors.Is(err, errRollback) {
+		t.Fatalf("WithTx = %v, want the rollback", err)
+	}
+	if readErr != nil {
+		t.Fatalf("CAGenerationsTx: %v", readErr)
+	}
+	found := slices.ContainsFunc(inTx, func(r CAGeneration) bool {
+		return r.Role == g.Role && r.Generation == g.Generation && bytes.Equal(r.PublicKey, g.PublicKey)
+	})
+	if !found || len(inTx) != len(CARoles)+1 {
+		t.Fatalf("CAGenerationsTx inside the transaction = %+v, want the %d rows of ca-init and generation 2 of user with its key", inTx, len(CARoles))
+	}
+	after, err := d.CAGenerations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(CARoles) || slices.ContainsFunc(after, func(r CAGeneration) bool { return r.Generation == 2 }) {
+		t.Fatalf("CAGenerations after the rollback = %+v, want only the %d rows of ca-init", after, len(CARoles))
+	}
 }

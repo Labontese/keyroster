@@ -895,8 +895,9 @@ func setCeremonyNow(t *testing.T, ts string) {
 
 // successorInputs are the flags a successor is built from, as root sign's
 // mismatch refusal names them: the CA flags too, given or not (03-12b
-// review), the switch's two included (03-12e2).
-const successorInputs = "--prev, --roots, --threshold, --policy, --ca-next, --ca-next-fingerprint, --ca-retire, --ca-switch and --drain-allowance"
+// review), the switch's two included (03-12e2), and the emergency's two
+// (03-13).
+const successorInputs = "--prev, --roots, --threshold, --policy, --ca-next, --ca-next-fingerprint, --ca-retire, --ca-switch, --drain-allowance, --ca-emergency and --ca-emergency-fingerprint"
 
 // TestRootSignSuccessor (KEY-07, owner decision 1) runs root sign --prev in
 // the homelab rotation shape: a genesis bundle by software roots A and B at
@@ -1516,7 +1517,7 @@ func TestRootSignSuccessor(t *testing.T) {
 	t.Run("ca_pubkeys_with_prev_refused", func(t *testing.T) {
 		out := filepath.Join(g.dir, "out-ca")
 		code, _, stderr := sign(t, out, prevPolicy, "1", nil, "--agent-key", a.fingerprint, "--ca-pubkeys", g.caPubkeys)
-		if code != 2 || !strings.Contains(stderr, "root sign: --ca-pubkeys is for a genesis bundle; a successor changes CA entries only with --ca-next and --ca-retire") {
+		if code != 2 || !strings.Contains(stderr, "root sign: --ca-pubkeys is for a genesis bundle; a successor changes CA entries only with --ca-next, --ca-retire, --ca-switch and --ca-emergency") {
 			t.Fatalf("--ca-pubkeys with --prev: exit %d, stderr %q", code, stderr)
 		}
 		mustNotExist(t, out)
@@ -1603,10 +1604,59 @@ func TestRootSignSuccessor(t *testing.T) {
 		out := filepath.Join(g.dir, "out-genesis-ca-next")
 		code, _, stderr := run(t, "root", "sign", "--ca-pubkeys", g.caPubkeys, "--policy", prevPolicy, "--roots", g.roots, "--threshold", "1",
 			"--out-dir", out, "--agent-key", a.fingerprint, "--ca-next", "user="+file, "--ca-next-fingerprint", "user="+fp)
-		if code != 2 || !strings.Contains(stderr, "root sign: --ca-next, --ca-next-fingerprint and --ca-retire need --prev") {
+		if code != 2 || !strings.Contains(stderr, "root sign: --ca-next, --ca-next-fingerprint, --ca-retire, --ca-emergency and --ca-emergency-fingerprint need --prev") {
 			t.Fatalf("--ca-next in genesis mode: exit %d, stderr %q", code, stderr)
 		}
 		mustNotExist(t, out)
+	})
+
+	// The emergency replacement (03-13).
+	t.Run("ca_emergency_fingerprint_mismatch", func(t *testing.T) {
+		file, _, fp := prepareFile(t, "user", 2)
+		_, _, other := prepareFile(t, "user", 2)
+		out := filepath.Join(g.dir, "out-ca-emergency-mismatch")
+		want := "ca_emergency_fingerprint_mismatch: --ca-emergency-fingerprint user=" + other + " is not the key of " + file + " (" + fp + "); nothing was written or signed"
+		code, _, stderr := sign(t, out, prevPolicy, "1", &a, "--ca-emergency", "user="+file, "--ca-emergency-fingerprint", "user="+other)
+		if code != 1 || !strings.Contains(stderr, want) {
+			t.Fatalf("a wrong --ca-emergency-fingerprint: exit %d, stderr %q; want exit 1 and %q", code, stderr, want)
+		}
+		mustNotExist(t, out)
+	})
+	t.Run("ca_emergency_file_needs_fingerprint", func(t *testing.T) {
+		file, _, _ := prepareFile(t, "user", 2)
+		usage(t, "em-no-fp", "--ca-emergency user=FILE needs --ca-emergency-fingerprint user=SHA256:...", "--ca-emergency", "user="+file)
+	})
+	t.Run("ca_emergency_fingerprint_without_file", func(t *testing.T) {
+		_, _, fp := prepareFile(t, "user", 2)
+		usage(t, "em-fp-only", "--ca-emergency-fingerprint user needs --ca-emergency user=FILE", "--ca-emergency-fingerprint", "user="+fp)
+		// The promotion form takes no file, so no fingerprint either.
+		usage(t, "em-promote-fp", "--ca-emergency-fingerprint user needs --ca-emergency user=FILE", "--ca-emergency", "user", "--ca-emergency-fingerprint", "user="+fp)
+	})
+	t.Run("ca_emergency_bad_form", func(t *testing.T) {
+		usage(t, "em-bad-form", "--ca-emergency user=: want ROLE or ROLE=FILE", "--ca-emergency", "user=")
+	})
+	t.Run("ca_emergency_and_ca_next_same_role", func(t *testing.T) {
+		file, _, fp := prepareFile(t, "user", 2)
+		usage(t, "em-and-next", "at most one CA change per role: user is named more than once",
+			"--ca-next", "user="+file, "--ca-next-fingerprint", "user="+fp, "--ca-emergency", "user")
+	})
+	t.Run("ca_emergency_needs_prev", func(t *testing.T) {
+		// A refusal reads no confirmation; an empty input keeps a run that
+		// is not refused from waiting on stdin.
+		prevIn := ceremonyInput
+		ceremonyInput = strings.NewReader("")
+		t.Cleanup(func() { ceremonyInput = prevIn })
+		_, _, fp := prepareFile(t, "user", 2)
+		const want = "root sign: --ca-next, --ca-next-fingerprint, --ca-retire, --ca-emergency and --ca-emergency-fingerprint need --prev"
+		for i, flagArgs := range [][]string{{"--ca-emergency", "user"}, {"--ca-emergency-fingerprint", "user=" + fp}} {
+			out := filepath.Join(g.dir, "out-genesis-ca-emergency-"+strconv.Itoa(i))
+			code, _, stderr := run(t, append([]string{"root", "sign", "--ca-pubkeys", g.caPubkeys, "--policy", prevPolicy, "--roots", g.roots, "--threshold", "1",
+				"--out-dir", out, "--agent-key", a.fingerprint}, flagArgs...)...)
+			if code != 2 || !strings.Contains(stderr, want) {
+				t.Fatalf("%v in genesis mode: exit %d, stderr %q; want exit 2 and %q", flagArgs, code, stderr, want)
+			}
+			mustNotExist(t, out)
+		}
 	})
 }
 

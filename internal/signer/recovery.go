@@ -353,7 +353,7 @@ func (s *Signer) checkRecoveryImports(imports []wire.RecoveryImport) ([]*krl.Par
 	for i, im := range imports {
 		m, err := krl.VerifyManifest(im.Manifest, im.Sig, im.KRL, s.bundle, s.installationID, 0)
 		if errors.Is(err, krl.ErrSigner) {
-			// Possible only after 03-13's ops-key rotation: the hold stays.
+			// Possible only after 03-13c's ops-key rotation: the hold stays.
 			return nil, 0, recoveryRefusal("recovery_import_invalid",
 				fmt.Errorf("import %d is signed under an ops key the restored trust bundle does not name: %w", i, err))
 		}

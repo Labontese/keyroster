@@ -106,8 +106,9 @@ type Signer struct {
 	// key-ID revocation is recorded under each of them.
 	roleCAKeys map[wire.CARole][][]byte
 	// installationKeys are the wire encodings of every key the installed
-	// bundle names (krl.InstallationKeys), which a key revocation refuses
-	// (key_is_ca_of_this_installation).
+	// bundle names (krl.InstallationKeys), which a machine or probe key
+	// must not equal (a key revocation reads krl.UnrevocableKeys instead,
+	// 03-13).
 	installationKeys map[string]bool
 	// newKRLTicker makes the ticker of krlLoop; tests replace it. nil
 	// means a time.Ticker of krlCheckInterval.

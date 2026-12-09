@@ -20,8 +20,9 @@ import (
 // a recovery carried), its issuance second (ValidAfter + 300), its
 // principals, the host cap recorded at its issuance (CapSeconds, which is
 // also its lifetime), the directory version it was issued under, the
-// SHA-256 of its request's signing bytes (zero for a carried one), and
-// whether it was revoked, at which directory version.
+// SHA-256 of its request's signing bytes (zero for a carried one),
+// whether it was revoked, at which directory version, and whether a
+// recovery carried it (03-13).
 type hostLatest struct {
 	cert           *ssh.Certificate
 	certBytes      []byte
@@ -34,11 +35,12 @@ type hostLatest struct {
 	reqSHA256      [32]byte
 	revoked        bool
 	revokedAtDir   uint64
+	carried        bool
 }
 
 // prev is the latest certificate as cert.HostCertRecent takes it.
 func (h hostLatest) prev() cert.HostPrev {
-	return cert.HostPrev{Cert: h.cert, CapSeconds: h.capSeconds, IssuedUnderDir: h.issuedUnderDir, Revoked: h.revoked, RevokedAtDir: h.revokedAtDir}
+	return cert.HostPrev{Cert: h.cert, CapSeconds: h.capSeconds, IssuedUnderDir: h.issuedUnderDir, Revoked: h.revoked, RevokedAtDir: h.revokedAtDir, Carried: h.carried}
 }
 
 // hostIndex is the signer's in-memory view of host issuance (03-09,
@@ -171,7 +173,7 @@ func (h *hostIndex) apply(l tlog.Leaf) error {
 			if c.ValidBefore > c.ValidAfter+300 {
 				life = c.ValidBefore - c.ValidAfter - 300
 			}
-			h.setLatest(c, rc.Cert, hostLatest{capSeconds: life, issuedUnderDir: kid.Directory})
+			h.setLatest(c, rc.Cert, hostLatest{capSeconds: life, issuedUnderDir: kid.Directory, carried: true})
 			if rc.Revoke {
 				h.markRevoked(k)
 			}
