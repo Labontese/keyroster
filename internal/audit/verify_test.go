@@ -3976,13 +3976,15 @@ func (hf *hostFixture) wantPass(t *testing.T) *Report {
 	return rep
 }
 
-// hostCAChange installs a version 2 successor whose host CA entry of
-// generation 1 is retired and whose new generation 2 entry, of a fresh key,
-// is active, and makes that key hf.hostCA (03-13). The fixture logs no
-// ca_init, so the new active entry needs no ca_generation.
+// hostCAChange logs generation 2 of the host CA, a fresh key, as a
+// ca_generation entry, installs a version 2 successor whose host CA entry
+// of generation 1 is retired and whose generation 2 entry, of that key, is
+// active, and makes that key hf.hostCA (03-13). An active entry above
+// generation 1 needs a logged generation, with or without a ca_init entry.
 func (hf *hostFixture) hostCAChange() {
 	hf.t.Helper()
 	k := newSigner(hf.t, "ed25519")
+	hf.add(tlog.KindCAGeneration, caGenBody(hf.t, "host", 2, k.PublicKey()))
 	next := hf.successor(hf.docs, func(b *trust.Bundle) {
 		b.CAs = slices.Clone(b.CAs)
 		at := slices.IndexFunc(b.CAs, func(c trust.CAEntry) bool { return c.Role == trust.RoleHost && c.Generation == 1 })
@@ -4801,6 +4803,20 @@ func emergencyLog(t testing.TB) (*revokeFixture, docs) {
 	return &revokeFixture{fixture: f}, d
 }
 
+// noInitLog is emergencyLog without the ca_init entry: its first entry is
+// the genesis bundle_install, under a genesis bundle that names
+// auditInstallationID, so that a revoke entry reaches its target checks
+// (03-13).
+func noInitLog(t testing.TB) (*revokeFixture, docs) {
+	t.Helper()
+	f := newBareFixture(t, "ed25519")
+	g := f.genesis()
+	g.InstallationID = auditInstallationID
+	d := f.signDocs(g, f.policy(), f.root)
+	f.addBundle(d)
+	return &revokeFixture{fixture: f}, d
+}
+
 // withNext returns an edit that adds generation gen of the user CA with key
 // pub in state next, after the active user entry.
 func withNext(pub ssh.PublicKey, gen uint32) func(*trust.Bundle) {
@@ -5560,7 +5576,7 @@ func userEmergency(k ssh.PublicKey) func(*trust.Bundle) {
 
 // TestVerifyEmergency (03-13): audit verify accepts an emergency install
 // whose new active key is a logged generation and refuses one whose key
-// the log never recorded once ca_init came first; it accepts a key
+// the log never recorded, with or without a ca_init entry; it accepts a key
 // revocation of a retired or draining CA key, and of a logged generation
 // the bundle names retired, and refuses one of an active or next CA key
 // and of a logged generation no bundle names retired or draining, as the
@@ -5627,6 +5643,39 @@ func TestVerifyEmergency(t *testing.T) {
 		f.addBundle(f.signDocs(f.successor(d, userEmergency(newSigner(t, "ed25519").PublicKey())), f.policy(), f.root))
 		refusedWith(t, f, "its active CA entry user (generation 2", "is no generation the log records")
 	})
+	t.Run("fresh_unlogged_no_ca_init_refused", func(t *testing.T) {
+		rf, d := noInitLog(t)
+		f := rf.fixture
+		f.addBundle(f.signDocs(f.successor(d, userEmergency(newSigner(t, "ed25519").PublicKey())), f.policy(), f.root))
+		refusedWith(t, f, "its active CA entry user (generation 2", "is no generation the log records")
+	})
+	t.Run("no_ca_init_generation_one_verifies", func(t *testing.T) {
+		rf, d := noInitLog(t)
+		rf.addNext(d, 2)
+		verified(t, rf.fixture, 2)
+	})
+	// revokedMadeActive revokes a fresh key by key, publishes the KRL and
+	// installs the user emergency that makes that key active with no
+	// ca_generation of it; the install is refused, with or without a
+	// ca_init entry, because the active entry is above generation 1 and no
+	// generation the log records.
+	revokedMadeActive := func(t *testing.T, rf *revokeFixture, d docs) {
+		t.Helper()
+		f := rf.fixture
+		k := newSigner(t, "ed25519").PublicKey()
+		revokeKey(rf, k.Marshal())
+		publish(rf, 1)
+		f.addBundle(f.signDocs(f.successor(d, userEmergency(k)), f.policy(), f.root))
+		refusedWith(t, f, "its active CA entry user (generation 2", "is no generation the log records")
+	}
+	t.Run("revoked_key_made_active_no_ca_init_refused", func(t *testing.T) {
+		rf, d := noInitLog(t)
+		revokedMadeActive(t, rf, d)
+	})
+	t.Run("revoked_key_made_active_refused", func(t *testing.T) {
+		rf, d := emergencyLog(t)
+		revokedMadeActive(t, rf, d)
+	})
 	t.Run("revoke_retired_ca_key_verifies", func(t *testing.T) {
 		rf := freshInstall(t, newSigner(t, "ed25519").PublicKey())
 		revokeKey(rf, rf.ca.PublicKey().Marshal())
@@ -5688,7 +5737,9 @@ func TestVerifyEmergency(t *testing.T) {
 	})
 	t.Run("retired_ca_key_machine_refused", func(t *testing.T) {
 		mf := newMachineFixture(t)
-		mf.installSuccessor(userEmergency(newSigner(t, "ed25519").PublicKey()))
+		k := newSigner(t, "ed25519").PublicKey()
+		mf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, k))
+		mf.installSuccessor(userEmergency(k))
 		mf.machines = append(mf.machines, directory.Machine{Name: "olduser", Key: trust.FormatKey(mf.ca.PublicKey()), Roles: []string{"deploy"},
 			MaxTTLSeconds: 3600, Status: directory.StatusActive})
 		mf.publish()
@@ -5697,7 +5748,9 @@ func TestVerifyEmergency(t *testing.T) {
 	})
 	t.Run("retired_ca_key_probe_refused", func(t *testing.T) {
 		pf := newProbeFixture(t)
-		pf.installSuccessor(userEmergency(newSigner(t, "ed25519").PublicKey()))
+		k := newSigner(t, "ed25519").PublicKey()
+		pf.add(tlog.KindCAGeneration, caGenBody(t, "user", 2, k))
+		pf.installSuccessor(userEmergency(k))
 		pf.addProbe(pf.key, false, func(p *probeIssue) { p.req.ProbeKey, p.probePoPKey = pf.ca.PublicKey().Marshal(), pf.ca }, nil, nil)
 		pf.wantFail(t, "probe_key_unusable")
 	})
