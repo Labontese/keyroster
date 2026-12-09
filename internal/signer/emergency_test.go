@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/Labontese/keyroster/internal/cert"
 	"github.com/Labontese/keyroster/internal/directory"
 	"github.com/Labontese/keyroster/internal/keystore"
 	"github.com/Labontese/keyroster/internal/keystore/software"
@@ -411,6 +412,39 @@ func TestEmergencyHostCert(t *testing.T) {
 		c3, r3 := h.mustHost(h.hostReq(h.ed, "web1"))
 		if !bytes.Equal(c3.Marshal(), c2.Marshal()) || r3.Serial != r2.Serial || r3.LeafIndex != r2.LeafIndex {
 			t.Fatalf("a new request 10 s after c2 got serial %d and leaf %d, want c2 back (serial %d, leaf %d)", r3.Serial, r3.LeafIndex, r2.Serial, r2.LeafIndex)
+		}
+		if n := h.leafCount(tlog.KindHostIssue); n != before {
+			t.Fatalf("%d host_issue leaves after the re-delivery, want %d", n, before)
+		}
+		if err := k.audit(t); err != nil {
+			t.Fatalf("audit after the re-delivery: %v", err)
+		}
+	})
+	t.Run("carried_retired_key_cert_redelivered", func(t *testing.T) {
+		// A recovery carries a certificate of web1's key signed by the
+		// retired host CA key, with a serial above c2's; it becomes the
+		// latest, and a carried certificate's signing key lifts no window,
+		// so a request 10 s after c2 gets it back (03-13).
+		h, k, c2, _ := replaced(t)
+		kid, err := cert.ParseKeyID(c2.KeyId)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ser := c2.Serial + 1
+		kid.Serial, kid.Request = ser, strings.Repeat("ef", 16)
+		carried, err := cert.Build(cert.Request{Profile: cert.Profile{CertType: ssh.HostCert, MaxTTL: time.Hour}, Subject: h.ed.PublicKey(),
+			Principals: c2.ValidPrincipals, Now: time.Unix(int64(issuedSecs(c2)), 0), ValidFor: 90 * time.Second, Serial: ser, KeyID: kid}, //nolint:gosec // G115: test times
+			h.fx.Roles[keystore.RoleHost], rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.recover(t, h.recoveryRequest(t, nil, []wire.RecoveredCertificate{{Cert: carried.Marshal()}}, nil))
+		before := h.leafCount(tlog.KindHostIssue)
+		h.tickTo(issuedSecs(c2) + 10)
+		c3, r3 := h.mustHost(h.hostReq(h.ed, "web1"))
+		if !bytes.Equal(c3.Marshal(), carried.Marshal()) || r3.Serial != ser {
+			t.Fatalf("a request 10 s after c2, after a recovery carried a certificate of the retired host CA key, got serial %d signed by %s, want the carried certificate back (serial %d)",
+				r3.Serial, ssh.FingerprintSHA256(c3.SignatureKey), ser)
 		}
 		if n := h.leafCount(tlog.KindHostIssue); n != before {
 			t.Fatalf("%d host_issue leaves after the re-delivery, want %d", n, before)

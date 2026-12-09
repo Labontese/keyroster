@@ -15,14 +15,16 @@ const MaxHostLifetime = 2592000
 // HostPrev is the latest host certificate for one host key (03-09), as the
 // signer's host index and audit verify keep it: the certificate, the host
 // cap recorded at its issuance (the host_issue leaf's CapSeconds), the
-// directory version it was issued under, and whether it was revoked, at
-// which directory version.
+// directory version it was issued under, whether it was revoked, at which
+// directory version, and whether a revocation_recovery carried it (Carried)
+// rather than a host_issue leaf issuing it (03-13).
 type HostPrev struct {
 	Cert           *ssh.Certificate
 	CapSeconds     uint64
 	IssuedUnderDir uint64
 	Revoked        bool
 	RevokedAtDir   uint64
+	Carried        bool
 }
 
 // HostCertRecent is the one host_cert_recent rule (03-09, Q-09-2, Q-09-5,

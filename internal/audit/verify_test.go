@@ -4096,6 +4096,32 @@ func TestVerifyHostIssue(t *testing.T) {
 		hf.addHost(hf.key, nil, nil, nil)
 		hf.wantFail(t, "host_cert_recent")
 	})
+	t.Run("carried_retired_key_cert_keeps_window_fails", func(t *testing.T) {
+		// After a host CA change and its one extra certificate, a recovery
+		// carries a certificate of the same host key signed by the retired
+		// host CA key, with a serial above the latest; it becomes the
+		// latest, and a carried certificate's signing key lifts no window
+		// (03-13).
+		hf := newHostFixture(t, 90)
+		old := hf.hostCA
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(10 * time.Second)
+		hf.hostCAChange()
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.advance(5 * time.Second)
+		rf := hf.rf()
+		hf.serial++
+		cur := hf.hostCA
+		hf.hostCA = old
+		lost := rf.lostHostCertFor(hf, hf.serial)
+		hf.hostCA = cur
+		rf.recover(nil, []wire.RecoveredCertificate{{Cert: lost.Marshal()}}, nil)
+		rf.publish(func(o *publishOpts) { o.bundle = 2 })
+		hf.wantPass(t)
+		hf.advance(5 * time.Second)
+		hf.addHost(hf.key, nil, nil, nil)
+		hf.wantFail(t, "host_cert_recent")
+	})
 	t.Run("nonzero_valid_for_fails", func(t *testing.T) {
 		hf := newHostFixture(t, 90)
 		hf.addHost(hf.key, func(h *hostIssue) { h.req.ValidForSeconds = 90 }, nil, nil)

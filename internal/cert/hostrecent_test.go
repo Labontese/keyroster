@@ -123,6 +123,16 @@ func TestHostCertRecent(t *testing.T) {
 			t.Fatalf("prev with no signing key, signedBy B, inside the window: %q, want host_cert_recent", got)
 		}
 	})
+	t.Run("carried_prev_keeps_window", func(t *testing.T) {
+		p := hostPrev(t0, 90, 90, 1, web...)
+		p.Cert.SignatureKey, p.Carried = a, true
+		if got := HostCertRecent(p, t0+10, 90, 1, web, b); got != "host_cert_recent" {
+			t.Fatalf("prev carried by a recovery, signed by A, signedBy B, inside the window: %q, want host_cert_recent (only an issued certificate's signing key lifts the window)", got)
+		}
+		if got := HostCertRecent(p, t0+30, 90, 1, web, b); got != "" {
+			t.Fatalf("prev carried by a recovery, signed by A, signedBy B, at +30 s: %q, want not recent (the window ends as before)", got)
+		}
+	})
 	t.Run("revoked_wins_over_key_change", func(t *testing.T) {
 		p := hostPrev(t0, 90, 90, 1, web...)
 		p.Cert.SignatureKey = a
