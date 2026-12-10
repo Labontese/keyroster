@@ -21,13 +21,14 @@ type statusDirectory struct {
 	authorized bool
 }
 
-// statusResponse builds a Status reply from the ca-init keys (in the fixed
-// role order user, host, machine, ops, log, whatever order caKeys is in),
-// the trust bundle and policy documents with their signatures, and the
-// directory. The Status snapshot (newStatusSnapshot) and InstallBundle both
-// use it, so the reply Status sends and the reply InstallBundle sizes
-// before installing are encoded by the same code against the same limit
-// (wire.MaxStatusFrame).
+// statusResponse builds a Status reply from the key rows caKeys (the keys
+// of the bundle in force at start, the ca_keys rows when InstallBundle
+// sizes the reply; in the fixed role order user, host, machine, ops, log,
+// whatever order caKeys is in), the trust bundle and policy documents with
+// their signatures, and the directory. The Status snapshot
+// (newStatusSnapshot) and InstallBundle both use it, so the reply Status
+// sends and the reply InstallBundle sizes before installing are encoded by
+// the same code against the same limit (wire.MaxStatusFrame).
 func statusResponse(caKeys []signerdb.CAKey, bundleVersion uint64, bundle, bundleSigs, policy, policySigs []byte, dir statusDirectory) *wire.StatusResponse {
 	r := &wire.StatusResponse{
 		Keys:                make([]wire.KeyStatus, 0, len(caKeys)),
@@ -64,10 +65,10 @@ type statusSnapshot struct {
 	err error
 }
 
-// newStatusSnapshot builds the snapshot of the ca-init keys, the trust
-// bundle row the signer loaded and the directory state ds (03-08i). The
-// reply is sized once here: its size depends only on the keys and the row,
-// because the directory part is fixed-size on the wire.
+// newStatusSnapshot builds the snapshot of the keys in force (Signer's
+// caKeys), the trust bundle row the signer loaded and the directory state
+// ds (03-08i). The reply is sized once here: its size depends only on the
+// keys and the row, because the directory part is fixed-size on the wire.
 func newStatusSnapshot(caKeys []signerdb.CAKey, row *signerdb.StoredBundle, ds directoryState) *statusSnapshot {
 	dir := statusDirectory{version: ds.directoryVersion, authorized: ds.directoryAuthorized}
 	if ds.directoryRaw != nil {
@@ -112,12 +113,13 @@ var errNoStatusDB = errors.New("signer: no read-only status handle")
 var errNoStatusSnapshot = errors.New("signer: no status snapshot")
 
 // Status reports, from the signer itself (D-18), every online key's
-// algorithm, custody and fingerprint as ca-init recorded them and start-up
-// re-checked them in the backend, the trust bundle and policy with their
-// signatures, and the installed directory's version, hash and
-// authorization. The reply is a copy of a snapshot that setDirectoryLocked
-// publishes after every committed directory change (03-08i), and Status
-// adds no state.
+// algorithm, custody and fingerprint as the stored generations of the
+// bundle in force record them and start-up opened them in the backend
+// (03-12, 03-13b; the recovery configuration opens only ops and log), the
+// trust bundle and policy with their signatures, and the installed
+// directory's version, hash and authorization. The reply is a copy of a
+// snapshot that setDirectoryLocked publishes after every committed
+// directory change (03-08i), and Status adds no state.
 //
 // Status takes no lock and reads nothing through the signer's main
 // database handle, so it answers at once while a signature holds s.mu,

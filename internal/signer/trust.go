@@ -397,7 +397,9 @@ func checkCAKeysGeneration1(caKeys []signerdb.CAKey, gens []signerdb.CAGeneratio
 
 // openRoleKey opens the ca-init key for role in the backend and requires
 // the custody the backend reports to be the recorded one, so a changed
-// backend option cannot present the same key under another custody.
+// backend option cannot present the same key under another custody. No
+// signer path opens a key through it since 03-13b (every path opens by
+// generation); tests use it to open the ca-init log key.
 func openRoleKey(be keystore.Backend, caKeys []signerdb.CAKey, role string) (keystore.CAKey, error) {
 	for _, k := range caKeys {
 		if k.Role != role {
@@ -485,22 +487,44 @@ func keyInForce(b *trust.Bundle, gens []signerdb.CAGeneration, role string) (sig
 }
 
 // openKeyInForce opens the ops or log key of b, the stored generation
-// keyInForce returns, through keystore.KeyFor with that row's generation
-// and location (openGenerationKey), and returns the key and the row
-// (03-13b). A key that does not open is bundle_key_unavailable, naming the
-// role, the generation and the fingerprint and wrapping the backend's
-// error; no other generation is tried.
+// keyInForce returns (openOnlineKey), and returns the key and the row
+// (03-13b).
 func openKeyInForce(be keystore.Backend, b *trust.Bundle, gens []signerdb.CAGeneration, role string) (keystore.CAKey, signerdb.CAGeneration, error) {
 	g, err := keyInForce(b, gens, role)
 	if err != nil {
 		return nil, signerdb.CAGeneration{}, err
 	}
-	key, err := openGenerationKey(be, g)
-	if err != nil {
-		return nil, g, fmt.Errorf("%w: the %s key of the bundle in force, generation %d (%s), does not open: %w",
-			ErrBundleKeyUnavailable, role, g.Generation, fingerprintOfWire(g.PublicKey), err)
+	key, err := openOnlineKey(be, g)
+	return key, g, err
+}
+
+// generationOne returns the stored generation-1 row of role: the ops or
+// log key in force before the genesis install (03-13b).
+func generationOne(gens []signerdb.CAGeneration, role string) (signerdb.CAGeneration, error) {
+	i := slices.IndexFunc(gens, func(g signerdb.CAGeneration) bool { return g.Role == role && g.Generation == 1 })
+	if i < 0 {
+		return signerdb.CAGeneration{}, fmt.Errorf("%w: no generation 1 of the %s key is stored", ErrBundleKeys, role)
 	}
-	return key, g, nil
+	return gens[i], nil
+}
+
+// openOnlineKey opens g, the ops or log key in force, through
+// keystore.KeyFor with the row's generation and location
+// (openGenerationKey). A key that does not open is bundle_key_unavailable,
+// naming the role, the generation and the fingerprint and wrapping the
+// backend's error; no other generation is tried. A row that does not parse,
+// or a key that opens with another custody than its row, is the
+// ErrBundleKeys mismatch openGenerationKey returns (03-13b).
+func openOnlineKey(be keystore.Backend, g signerdb.CAGeneration) (keystore.CAKey, error) {
+	key, err := openGenerationKey(be, g)
+	if errors.Is(err, ErrBundleKeys) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: the %s key in force, generation %d (%s), does not open: %w",
+			ErrBundleKeyUnavailable, g.Role, g.Generation, fingerprintOfWire(g.PublicKey), err)
+	}
+	return key, nil
 }
 
 // checkOnlineKeysUnchanged refuses a bundle b whose ops or log key is not
@@ -588,19 +612,19 @@ type trustState struct {
 	opsKey   keystore.CAKey
 }
 
-// loadTrust reads the ca-init keys and the latest installed bundle,
-// checks them (checkStoredTrust) and opens every bundle key in the
-// backend. It refuses when ca-init or install-bundle has not run, when the
-// stored bundle no longer matches the stored keys or its policy, when
-// any bundle key (CA, ops or log) is missing from the backend (KEY-01;
-// bundle_key_unavailable for the ops and log keys, 03-13b),
-// and, before it opens any key, when the backend still holds, or cannot
-// say whether it holds, the key of a draining CA entry of the bundle
-// (draining_key_still_usable, 03-12e). In the recovery configuration
-// (recovery true, 03-12e) it keeps every check that needs no CA key, opens
-// only the ops and log keys, leaves the CA key map empty, so every
-// issuance path refuses ca_not_configured, and skips the draining-key
-// refusal.
+// loadTrust reads the ca_keys rows, the stored generations and the latest
+// installed bundle, checks them (checkStoredTrust) and opens every key of
+// the bundle in force in the backend, by generation. It refuses when
+// ca-init or install-bundle has not run, when the stored bundle no longer
+// matches the stored keys or its policy, when any bundle key (CA, ops or
+// log) is missing from the backend (KEY-01; bundle_key_unavailable for the
+// ops and log keys, 03-13b), and, before it opens any key, when the
+// backend still holds, or cannot say whether it holds, the key of a
+// draining CA entry of the bundle (draining_key_still_usable, 03-12e). In
+// the recovery configuration (recovery true, 03-12e) it keeps every check
+// that needs no CA key, opens only the ops and log keys, leaves the CA key
+// map empty, so every issuance path refuses ca_not_configured, and skips
+// the draining-key refusal.
 func loadTrust(ctx context.Context, db *signerdb.DB, be keystore.Backend, recovery bool) (*trustState, error) {
 	caKeys, err := db.CAKeys(ctx)
 	if errors.Is(err, signerdb.ErrNotInitialised) {

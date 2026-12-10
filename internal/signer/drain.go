@@ -108,8 +108,7 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 		}
 		return nil, nil, fmt.Errorf("%w: %w", ErrBundleInstall, err)
 	}
-	// The genesis install opens the ca-init log key from ca_keys, so the
-	// rows must equal generation 1 here as at start (03-12, 03-13b).
+	// An edited ca_keys row is refused here as at start (03-12, 03-13b).
 	if err := checkCAKeysGeneration1(caKeys, gens); err != nil {
 		return nil, nil, err
 	}
@@ -117,14 +116,18 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 	if err != nil && !errors.Is(err, signerdb.ErrNoBundle) {
 		return nil, nil, err
 	}
-	// The log key in force: the ca-init key before the genesis install,
-	// else the installed bundle's log generation (openKeyInForce, 03-13b).
+	// The log key in force, opened by generation: generation 1 before the
+	// genesis install, else the installed bundle's log generation
+	// (openOnlineKey, openKeyInForce, 03-13b).
 	var (
 		logKey    keystore.CAKey
 		installed *trust.Bundle
 	)
 	if latest == nil {
-		logKey, err = openRoleKey(be, caKeys, "log")
+		var g signerdb.CAGeneration
+		if g, err = generationOne(gens, "log"); err == nil {
+			logKey, err = openOnlineKey(be, g)
+		}
 	} else if installed, err = trust.ParseBundle(latest.Bundle); err != nil {
 		return nil, nil, fmt.Errorf("installed bundle: %w", err)
 	} else {

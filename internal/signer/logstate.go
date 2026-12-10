@@ -275,11 +275,9 @@ func LogKeyInForce(ctx context.Context, db *signerdb.DB) (ssh.PublicKey, error) 
 	stored, err := db.LatestBundle(ctx)
 	switch {
 	case errors.Is(err, signerdb.ErrNoBundle):
-		i := slices.IndexFunc(gens, func(r signerdb.CAGeneration) bool { return r.Role == "log" && r.Generation == 1 })
-		if i < 0 {
-			return nil, fmt.Errorf("%w: no generation 1 of the log key is stored", ErrBundleKeys)
+		if g, err = generationOne(gens, "log"); err != nil {
+			return nil, err
 		}
-		g = gens[i]
 	case err != nil:
 		return nil, err
 	default:
@@ -340,7 +338,8 @@ func LogDrain(ctx context.Context, db *signerdb.DB, logKey ssh.PublicKey) (*krl.
 // policy admin, nor a root of any trust bundle the log records, carry a
 // usable profile for every CA role and its log key's origin, and be
 // byte-identical to the body of the last bundle_install entry of the log.
-// With no bundle installed, the log must record none. The latest stored
+// With no bundle installed, the log must record none and the ca_keys rows
+// must still equal generation 1. The latest stored
 // directory must likewise be the one the last directory_install entry
 // records (checkDirectoryLogged), and the published KRL state the one the
 // last krl_publish entry records (checkKRLLogged), as serve requires at
@@ -394,6 +393,11 @@ func CheckTrust(ctx context.Context, db *signerdb.DB) error {
 		if err := installs.checkAdmins(ts.policy); err != nil {
 			return err
 		}
+	} else if err := checkCAKeysGeneration1(snap.CAKeys, snap.CAGenerations); err != nil {
+		// Before the genesis install doctor checks the log under
+		// generation 1 (LogKeyInForce), so an edited ca_keys row is
+		// refused here (03-13b).
+		return err
 	}
 	if err := checkBundleLogged(snap.Bundle, installs.last); err != nil {
 		return err
