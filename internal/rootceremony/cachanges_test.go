@@ -312,3 +312,81 @@ func TestRootSetLine(t *testing.T) {
 		}
 	})
 }
+
+// TestLogKeyLine and TestOpsKeyLine (03-13b): the key lines of a successor
+// show unchanged, or CHANGED with the old and the new fingerprint, and a
+// key that stays under another alg or custody as changed too.
+func TestLogKeyLine(t *testing.T) {
+	t.Run("unchanged", func(t *testing.T) {
+		prev, next := caPairs(t, nil)
+		if got := LogKeyLine(prev, next); got != "Log key change: unchanged\n" {
+			t.Fatalf("LogKeyLine = %q", got)
+		}
+	})
+	t.Run("changed", func(t *testing.T) {
+		newKey, newFP := seededKey(t, 60)
+		prev, next := caPairs(t, func(_, next *trust.Bundle) {
+			pub, err := trust.ParseKey(newKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.Log.Key, next.Log.Origin = newKey, trust.LogOrigin(pub)
+		})
+		oldFP, _ := describe(prev.Log.Key)
+		want := "Log key change: CHANGED " + oldFP + " -> " + newFP + ", new origin " + next.Log.Origin + "\n"
+		if got := LogKeyLine(prev, next); got != want {
+			t.Fatalf("LogKeyLine = %q, want %q", got, want)
+		}
+		if !strings.HasPrefix(next.Log.Origin, trust.LogOriginPrefix) || next.Log.Origin == prev.Log.Origin {
+			t.Fatalf("the vector's new origin %q is not a new keyroster origin", next.Log.Origin)
+		}
+	})
+	t.Run("same_key_other_custody", func(t *testing.T) {
+		prev, next := caPairs(t, func(prev, next *trust.Bundle) { next.Log.Custody = prev.Log.Custody + "-moved" })
+		fp, _ := describe(prev.Log.Key)
+		want := "Log key change: CHANGED " + fp + " -> " + fp + ", custody " + prev.Log.Custody + " -> " + next.Log.Custody + ", new origin " + next.Log.Origin + "\n"
+		if got := LogKeyLine(prev, next); got != want {
+			t.Fatalf("LogKeyLine = %q, want %q", got, want)
+		}
+	})
+	t.Run("same_key_other_alg", func(t *testing.T) {
+		prev, next := caPairs(t, func(prev, next *trust.Bundle) { next.Log.Alg = prev.Log.Alg + "-other" })
+		got := LogKeyLine(prev, next)
+		if !strings.HasPrefix(got, "Log key change: CHANGED ") || !strings.Contains(got, ", alg "+prev.Log.Alg+" -> "+next.Log.Alg+",") {
+			t.Fatalf("LogKeyLine = %q", got)
+		}
+	})
+}
+
+func TestOpsKeyLine(t *testing.T) {
+	t.Run("unchanged", func(t *testing.T) {
+		prev, next := caPairs(t, nil)
+		if got := OpsKeyLine(prev, next); got != "Ops key change: unchanged\n" {
+			t.Fatalf("OpsKeyLine = %q", got)
+		}
+	})
+	t.Run("changed", func(t *testing.T) {
+		newKey, newFP := seededKey(t, 61)
+		prev, next := caPairs(t, func(_, next *trust.Bundle) { next.OpsKey.Key = newKey })
+		oldFP, _ := describe(prev.OpsKey.Key)
+		want := "Ops key change: CHANGED " + oldFP + " -> " + newFP + "\n"
+		if got := OpsKeyLine(prev, next); got != want {
+			t.Fatalf("OpsKeyLine = %q, want %q", got, want)
+		}
+	})
+	t.Run("same_key_other_custody", func(t *testing.T) {
+		prev, next := caPairs(t, func(prev, next *trust.Bundle) { next.OpsKey.Custody = prev.OpsKey.Custody + "-moved" })
+		fp, _ := describe(prev.OpsKey.Key)
+		want := "Ops key change: CHANGED " + fp + " -> " + fp + ", custody " + prev.OpsKey.Custody + " -> " + next.OpsKey.Custody + "\n"
+		if got := OpsKeyLine(prev, next); got != want {
+			t.Fatalf("OpsKeyLine = %q, want %q", got, want)
+		}
+	})
+	t.Run("same_key_other_alg", func(t *testing.T) {
+		prev, next := caPairs(t, func(prev, next *trust.Bundle) { next.OpsKey.Alg = prev.OpsKey.Alg + "-other" })
+		want := "Ops key change: CHANGED "
+		if got := OpsKeyLine(prev, next); !strings.HasPrefix(got, want) || !strings.Contains(got, ", alg "+prev.OpsKey.Alg+" -> "+next.OpsKey.Alg+"\n") {
+			t.Fatalf("OpsKeyLine = %q", got)
+		}
+	})
+}

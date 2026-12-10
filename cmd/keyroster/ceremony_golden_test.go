@@ -5,8 +5,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -291,6 +293,14 @@ func checkGolden(t *testing.T, name, got string, write bool) {
 	t.Errorf("golden %s.golden: first difference at line %d\nwant: %q\ngot:  %q\nwhole output:\n%s", name, n+1, line(wl), line(gl), got)
 }
 
+// invariantT is what checkInvariants needs of a test: *testing.T, or a
+// recorder in the test that shows a broken layout fails it (03-13b).
+type invariantT interface {
+	Helper()
+	Errorf(format string, args ...any)
+	Fatalf(format string, args ...any)
+}
+
 // The kinds of output checkInvariants knows.
 const (
 	kindSuccessorRootSign    = "successor root_sign"
@@ -301,7 +311,7 @@ const (
 // checkInvariants checks the display's structure without reading any golden
 // (03-14b), so a regenerated golden cannot confirm a broken layout. Each
 // broken rule is a t.Errorf starting "invariant:".
-func checkInvariants(t *testing.T, kind, got string) {
+func checkInvariants(t invariantT, kind, got string) {
 	t.Helper()
 	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
 	first := func(prefix string) int {
@@ -390,6 +400,27 @@ func checkInvariants(t *testing.T, kind, got string) {
 					t.Errorf("invariant: line %d %q is not after the Successor of trust bundle line (%d), before the Trust bundle version line (%d) and at or before the root-set line (%d)", i+1, l, succ+1, tbv+1, rootSet+1)
 				}
 			}
+		}
+	}
+
+	// The log- and ops-key lines (03-13b): a successor output holds exactly
+	// one line of each prefix, after the root-set line and before the
+	// "Trust bundle version" line; a genesis output holds none. The
+	// prefixes are ones no summary line starts with.
+	for _, prefix := range []string{"Log key change: ", "Ops key change: "} {
+		n, at := count(prefix), first(prefix)
+		if kind == kindGenesis {
+			if n != 0 {
+				t.Errorf("invariant: a genesis output has %d %q lines, want none", n, prefix)
+			}
+			continue
+		}
+		rootSet, tbv := first("Root set: "), first("Trust bundle version")
+		switch {
+		case n != 1:
+			t.Errorf("invariant: %d %q lines, want exactly 1", n, prefix)
+		case rootSet < 0 || tbv < 0 || at < rootSet || at > tbv:
+			t.Errorf("invariant: the %q line (line %d) is not after the root-set line (%d) and before the Trust bundle version line (%d)", prefix, at+1, rootSet+1, tbv+1)
 		}
 	}
 
@@ -682,5 +713,98 @@ func TestCeremonyGolden(t *testing.T) {
 		t.Run("trust_verify", func(t *testing.T) {
 			checkCeremony(t, kindGenesis, "genesis_pop.trust_verify", tv, true)
 		})
+	})
+}
+
+// invariantRecorder collects what checkInvariants reports, so a test can
+// show that a broken layout fails it (03-13b).
+type invariantRecorder struct{ errs []string }
+
+func (r *invariantRecorder) Helper() {}
+func (r *invariantRecorder) Errorf(format string, args ...any) {
+	r.errs = append(r.errs, fmt.Sprintf(format, args...))
+}
+func (r *invariantRecorder) Fatalf(format string, args ...any) {
+	r.errs = append(r.errs, fmt.Sprintf(format, args...))
+}
+
+// TestCeremonyKeyLineInvariants (03-13b): checkInvariants accepts a
+// successor output with its one log-key and one ops-key line and refuses
+// one that misses, doubles or misplaces either, and a genesis output that
+// holds one. The outputs are the committed goldens, edited line by line.
+func TestCeremonyKeyLineInvariants(t *testing.T) {
+	golden := func(name string) []string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("testdata", "ceremony", name+".golden")) //nolint:gosec // G304: a fixed test file
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	}
+	find := func(lines []string, prefix string) int {
+		t.Helper()
+		for i, l := range lines {
+			if strings.HasPrefix(l, prefix) {
+				return i
+			}
+		}
+		t.Fatalf("no line starts with %q", prefix)
+		return -1
+	}
+	check := func(kind string, lines []string) []string {
+		r := &invariantRecorder{}
+		checkInvariants(r, kind, strings.Join(lines, "\n")+"\n")
+		return r.errs
+	}
+	without := func(lines []string, i int) []string {
+		return append(slices.Clone(lines[:i]), lines[i+1:]...)
+	}
+	for _, kind := range []struct{ kind, name string }{
+		{kindSuccessorRootSign, "successor_unchanged.root_sign"},
+		{kindSuccessorTrustVerify, "successor_unchanged.trust_verify"},
+	} {
+		lines := golden(kind.name)
+		logAt, opsAt := find(lines, "Log key change: "), find(lines, "Ops key change: ")
+		rootSet, tbv := find(lines, "Root set: "), find(lines, "Trust bundle version")
+		if !(rootSet < logAt && logAt < opsAt && opsAt < tbv) {
+			t.Fatalf("%s: the key lines are not between the root-set line and the Trust bundle version line", kind.name)
+		}
+		t.Run(kind.kind+"/accepted", func(t *testing.T) {
+			if errs := check(kind.kind, lines); len(errs) != 0 {
+				t.Fatalf("a successor output with both lines fails: %q", errs)
+			}
+		})
+		t.Run(kind.kind+"/missing_log_line_refused", func(t *testing.T) {
+			if errs := check(kind.kind, without(lines, logAt)); len(errs) != 1 || !strings.Contains(errs[0], `"Log key change: "`) {
+				t.Fatalf("errors = %q, want one naming the log-key line", errs)
+			}
+		})
+		t.Run(kind.kind+"/missing_ops_line_refused", func(t *testing.T) {
+			if errs := check(kind.kind, without(lines, opsAt)); len(errs) != 1 || !strings.Contains(errs[0], `"Ops key change: "`) {
+				t.Fatalf("errors = %q, want one naming the ops-key line", errs)
+			}
+		})
+		t.Run(kind.kind+"/doubled_line_refused", func(t *testing.T) {
+			doubled := slices.Insert(slices.Clone(lines), opsAt+1, lines[opsAt])
+			if errs := check(kind.kind, doubled); len(errs) != 1 || !strings.Contains(errs[0], `"Ops key change: "`) {
+				t.Fatalf("errors = %q, want one naming the ops-key line", errs)
+			}
+		})
+		t.Run(kind.kind+"/line_before_root_set_refused", func(t *testing.T) {
+			moved := slices.Insert(without(lines, logAt), rootSet, lines[logAt])
+			if errs := check(kind.kind, moved); len(errs) != 1 || !strings.Contains(errs[0], `"Log key change: "`) {
+				t.Fatalf("errors = %q, want one naming the log-key line", errs)
+			}
+		})
+	}
+	t.Run("genesis_with_a_line_refused", func(t *testing.T) {
+		lines := golden("genesis_pop.root_sign")
+		if errs := check(kindGenesis, lines); len(errs) != 0 {
+			t.Fatalf("the genesis golden fails: %q", errs)
+		}
+		with := slices.Insert(slices.Clone(lines), find(lines, "Trust bundle version"), "Log key change: unchanged")
+		if errs := check(kindGenesis, with); len(errs) != 1 || !strings.Contains(errs[0], `"Log key change: "`) {
+			t.Fatalf("errors = %q, want one naming the log-key line", errs)
+		}
 	})
 }
