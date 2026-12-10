@@ -14,6 +14,7 @@ files_modified:
   - internal/trust/fuzz_test.go
   - internal/rootceremony/cachanges.go
   - internal/rootceremony/cachanges_test.go
+  - internal/rootceremony/imports_test.go
   - cmd/keyroster/root.go
   - cmd/keyroster/trust.go
   - cmd/keyroster/canext.go
@@ -184,7 +185,7 @@ Out of scope: generations (S3, S6), the ceremony lines (S2), the flag (S7), the 
 
 <task type="auto">
   <name>S2: The log and ops lines of the ceremony output</name>
-  <files>internal/rootceremony/cachanges.go, internal/rootceremony/cachanges_test.go, cmd/keyroster/root.go, cmd/keyroster/trust.go, cmd/keyroster/ceremony_golden_test.go, the 18 successor goldens under cmd/keyroster/testdata/ceremony/</files>
+  <files>internal/rootceremony/cachanges.go, internal/rootceremony/cachanges_test.go, internal/rootceremony/imports_test.go, cmd/keyroster/root.go, cmd/keyroster/trust.go, cmd/keyroster/ceremony_golden_test.go, the 18 successor goldens under cmd/keyroster/testdata/ceremony/</files>
   <read_first>`RootSetLine` (the model); `Summary` (already prints lines starting `Ops key (KRL authority): ` and `Log key: `); `checkInvariants` (knows no line after `Root set: `).</read_first>
   <behavior>
     - Root sign `--prev` and trust verify `--prev` print, right after the root-set line, one line for the log key and one for the ops key: unchanged, or `CHANGED` with old and new fingerprints (the log line also names the new origin).
