@@ -766,7 +766,7 @@ func TestCeremonyKeyLineInvariants(t *testing.T) {
 		lines := golden(kind.name)
 		logAt, opsAt := find(lines, "Log key change: "), find(lines, "Ops key change: ")
 		rootSet, tbv := find(lines, "Root set: "), find(lines, "Trust bundle version")
-		if !(rootSet < logAt && logAt < opsAt && opsAt < tbv) {
+		if rootSet >= logAt || logAt >= opsAt || opsAt >= tbv {
 			t.Fatalf("%s: the key lines are not between the root-set line and the Trust bundle version line", kind.name)
 		}
 		t.Run(kind.kind+"/accepted", func(t *testing.T) {
