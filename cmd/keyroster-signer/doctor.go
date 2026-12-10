@@ -361,20 +361,17 @@ func readDBFacts(ctx context.Context, db *signerdb.DB, f *doctor.Facts, override
 	if err != nil {
 		return nil, err
 	}
-	var logKey ssh.PublicKey
 	for _, k := range keys {
 		f.CAKeys = append(f.CAKeys, doctor.CAKeyFact{Role: k.Role, Alg: k.Alg, Custody: k.Custody})
-		if k.Role == "log" {
-			if logKey, err = ssh.ParsePublicKey(k.PublicKey); err != nil {
-				return nil, fmt.Errorf("recorded log key: %w", err)
-			}
-		}
 	}
-	if logKey == nil {
-		return nil, errors.New("no log key recorded")
+	// The log is checked under the log key of the bundle in force, never
+	// the ca_keys row (03-13b). One walk: CheckLog's verified rebuild with
+	// the drain scan (03-12e).
+	var drain *krl.DrainMax
+	logKey, err := signer.LogKeyInForce(ctx, db)
+	if err == nil {
+		drain, err = signer.LogDrain(ctx, db, logKey)
 	}
-	// One walk: CheckLog's verified rebuild with the drain scan (03-12e).
-	drain, err := signer.LogDrain(ctx, db, logKey)
 	if err != nil {
 		f.LogDetail = err.Error()
 	} else {
@@ -396,8 +393,8 @@ func readDBFacts(ctx context.Context, db *signerdb.DB, f *doctor.Facts, override
 		}
 	}
 	// The checks serve runs on the bundle at start, except opening the
-	// keys in the backend: the recorded log key above is checked against
-	// the bundle's here.
+	// keys in the backend: the ca_keys rows are checked against generation
+	// 1 and the bundle's keys against the stored generations here.
 	if err := signer.CheckTrust(ctx, db); err != nil {
 		f.TrustError = err.Error()
 	}

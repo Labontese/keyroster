@@ -108,7 +108,28 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 		}
 		return nil, nil, fmt.Errorf("%w: %w", ErrBundleInstall, err)
 	}
-	logKey, err := openRoleKey(be, caKeys, "log")
+	// The genesis install opens the ca-init log key from ca_keys, so the
+	// rows must equal generation 1 here as at start (03-12, 03-13b).
+	if err := checkCAKeysGeneration1(caKeys, gens); err != nil {
+		return nil, nil, err
+	}
+	latest, err := db.LatestBundle(ctx)
+	if err != nil && !errors.Is(err, signerdb.ErrNoBundle) {
+		return nil, nil, err
+	}
+	// The log key in force: the ca-init key before the genesis install,
+	// else the installed bundle's log generation (openKeyInForce, 03-13b).
+	var (
+		logKey    keystore.CAKey
+		installed *trust.Bundle
+	)
+	if latest == nil {
+		logKey, err = openRoleKey(be, caKeys, "log")
+	} else if installed, err = trust.ParseBundle(latest.Bundle); err != nil {
+		return nil, nil, fmt.Errorf("installed bundle: %w", err)
+	} else {
+		logKey, _, err = openKeyInForce(be, installed, gens, "log")
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -129,29 +150,19 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 	var (
 		b            *trust.Bundle
 		p            *trust.Policy
-		installed    *trust.Bundle
 		installedPol *trust.Policy
 	)
-	latest, err := db.LatestBundle(ctx)
-	if err == nil || errors.Is(err, signerdb.ErrNoBundle) {
-		// A successor is verified against the installed record, so that
-		// record must be the one the verified log carries.
-		if cerr := checkBundleLogged(latest, lw.loaded.last); cerr != nil {
-			return nil, nil, cerr
-		}
+	// A successor is verified against the installed record, so that
+	// record must be the one the verified log carries.
+	if err := checkBundleLogged(latest, lw.loaded.last); err != nil {
+		return nil, nil, err
 	}
 	switch {
-	case errors.Is(err, signerdb.ErrNoBundle):
+	case latest == nil:
 		b, p, err = trust.VerifyGenesisBundle(bundle, bundleSigs, policy, policySigs, pins, threshold)
-	case err != nil:
-		return nil, nil, err
 	case len(pins) != 0 || threshold != 0:
 		return nil, nil, fmt.Errorf("%w: bundle version %d is installed; a successor is verified against it, so --pin and --threshold apply to the genesis bundle only", ErrBundleInstall, latest.Version)
 	default:
-		installed, err = trust.ParseBundle(latest.Bundle)
-		if err != nil {
-			return nil, nil, fmt.Errorf("installed bundle: %w", err)
-		}
 		// The upper bound of a switch reads the installed policy too
 		// (03-12e).
 		installedPol, err = trust.ParsePolicy(latest.Policy)
@@ -170,6 +181,9 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 		return nil, nil, err
 	}
 	if err := checkBundleKeys(b, caKeys, gens); err != nil {
+		return nil, nil, err
+	}
+	if err := checkOnlineKeysUnchanged(b, installed, gens); err != nil {
 		return nil, nil, err
 	}
 	if err := checkPolicyAdmins(b, p, gens); err != nil {
