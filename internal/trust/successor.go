@@ -37,6 +37,8 @@ type SuccessorOptions struct {
 	// CAEmergency are the emergency replacements of compromised CA keys,
 	// one per role (03-13).
 	CAEmergency []CAEmergency
+	// LogRotate, when set, is the new log key of the successor (03-13b).
+	LogRotate *KeyEntry
 }
 
 // CAEmergency is the emergency replacement of role's active CA key in one

@@ -544,3 +544,67 @@ func TestBuildSuccessorSwitch(t *testing.T) {
 		}
 	})
 }
+
+// buildLogRotate builds r's successor under the previous roots and policy
+// with the new log key rotate (03-13b).
+func (r *rotation) buildLogRotate(rotate *KeyEntry) (*Bundle, error) {
+	return BuildSuccessor(r.prev, r.prevBytes, r.policy, SuccessorOptions{
+		Roots: r.prev.Root.Keys, Threshold: 1, Policy: r.policy, IssuedAt: rotationIssued, LogRotate: rotate,
+	})
+}
+
+// TestBuildSuccessorLogRotate (03-13b): BuildSuccessor's LogRotate replaces
+// the log entry with the new key, its algorithm and custody, and the origin
+// LogOrigin derives from the key; it refuses the log key in force, and a key
+// of the previous bundle is refused before the chain rule by Validate.
+func TestBuildSuccessorLogRotate(t *testing.T) {
+	t.Run("sets_entry_and_origin", func(t *testing.T) {
+		r := newRotation(t)
+		pub := p256Key(t, seedLogNext).PublicKey()
+		rotate := KeyEntry{Key: keyOf(p256Key(t, seedLogNext)), Alg: ssh.KeyAlgoECDSA256, Custody: "software"}
+		asked := rotate
+		b, err := r.buildLogRotate(&asked)
+		if err != nil {
+			t.Fatalf("BuildSuccessor: %v", err)
+		}
+		want := LogEntry{Key: rotate.Key, Alg: rotate.Alg, Custody: rotate.Custody, Origin: LogOrigin(pub)}
+		if b.Log != want {
+			t.Fatalf("successor log entry %+v, want %+v", b.Log, want)
+		}
+		if b.OpsKey != r.prev.OpsKey || !slices.Equal(b.CAs, r.prev.CAs) {
+			t.Fatalf("the log rotation changed more than the log entry: ops %+v, CAs %+v", b.OpsKey, b.CAs)
+		}
+		if asked != rotate {
+			t.Fatal("the builder edited the caller's entry")
+		}
+		if err := r.verify(t, r.prevBytes, r.policy, mustCanonical(t, b), r.policy, r.a); err != nil {
+			t.Fatalf("VerifySuccessor of the log rotation: %v", err)
+		}
+	})
+	t.Run("same_as_prev_refused", func(t *testing.T) {
+		// The log key in force, alg and custody unchanged: the chain rule
+		// alone would accept the result as an unchanged entry, so only the
+		// builder can refuse it.
+		r := newRotation(t)
+		b, err := r.buildLogRotate(&KeyEntry{Key: r.prev.Log.Key, Alg: r.prev.Log.Alg, Custody: r.prev.Log.Custody})
+		if b != nil || !errors.Is(err, ErrVersionChain) || !strings.Contains(err.Error(), "the new log key is the log key in force") {
+			t.Fatalf("BuildSuccessor = %+v, %v; want ErrVersionChain, the new log key is the log key in force", b, err)
+		}
+	})
+	t.Run("key_of_prev_ca_refused", func(t *testing.T) {
+		// The CA entry stays in the successor, so Validate refuses the
+		// duplicate key before the chain rule runs.
+		r := newRotation(t)
+		b, err := r.buildLogRotate(&KeyEntry{Key: r.prev.CAs[0].Key, Alg: r.prev.CAs[0].Alg, Custody: r.prev.CAs[0].Custody})
+		if b != nil || !errors.Is(err, ErrDuplicateKey) {
+			t.Fatalf("BuildSuccessor = %+v, %v; want ErrDuplicateKey", b, err)
+		}
+	})
+	t.Run("key_not_parsed_refused", func(t *testing.T) {
+		r := newRotation(t)
+		b, err := r.buildLogRotate(&KeyEntry{Key: "not a key", Alg: ssh.KeyAlgoECDSA256, Custody: "vtpm"})
+		if b != nil || !errors.Is(err, ErrInvalid) {
+			t.Fatalf("BuildSuccessor = %+v, %v; want ErrInvalid", b, err)
+		}
+	})
+}
