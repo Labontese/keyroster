@@ -126,8 +126,11 @@ type Signer struct {
 	// latest bundle version through (03-08i).
 	statusDB *signerdb.DB
 
-	// caKeys are the ca-init keys as recorded, each opened in the
-	// backend at start with that custody (openRoleKey). Fixed for the
+	// caKeys are the keys of the bundle in force, one row per role, never
+	// the ca_keys rows: the stored generation of each CA role's active
+	// entry (activeGeneration) and of the ops and log keys (keyInForce).
+	// Each is opened in the backend at start by generation (03-12,
+	// 03-13b); a recovery start opens only ops and log. Fixed for the
 	// life of the process; Status reports them. Only New sets it, which
 	// TestStatusWriters checks (03-08i).
 	caKeys []signerdb.CAKey

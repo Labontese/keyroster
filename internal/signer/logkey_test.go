@@ -432,7 +432,7 @@ func TestStartBundleKeyUnavailable(t *testing.T) {
 			g2 := logGeneration(t, e, tc.role, true)
 			e.be.drop(t, tc.role, 1)
 			rb := newRouteBackend(e.be)
-			refusedStart(t, e, rb, tc.recovery, string(tc.role), 1, fpOfSigner(e.fx.Roles[tc.role]))
+			_ = refusedStart(t, e, rb, tc.recovery, string(tc.role), 1, fpOfSigner(e.fx.Roles[tc.role]))
 			for _, o := range rb.opens(tc.role) {
 				if o.generation != 1 {
 					t.Fatalf("the start tried generation %d of the %s key (%s) after generation 1 did not open", o.generation, tc.role, fingerprintOfWire(g2.PublicKey))
@@ -450,7 +450,7 @@ func TestStartBundleKeyUnavailable(t *testing.T) {
 				putInForce(t, e, setOps(t, g2))
 			}
 			rb := newRouteBackend(e.be)
-			refusedStart(t, e, rb, false, string(role), 2, fingerprintOfWire(g2.PublicKey))
+			_ = refusedStart(t, e, rb, false, string(role), 2, fingerprintOfWire(g2.PublicKey))
 			for _, o := range rb.opens(role) {
 				if o.generation != 2 {
 					t.Fatalf("the start opened generation %d of the %s key, the bundle in force names generation 2", o.generation, role)
