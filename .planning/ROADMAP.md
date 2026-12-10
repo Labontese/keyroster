@@ -288,7 +288,7 @@ Plans:
 - [x] 03-13-PLAN.md — Key rotation, emergency CA replacement (D-14, KEY-08, REVOKE-01): one root ceremony replaces a compromised CA key, a retired or draining CA key is revoked by key, the e2e-keyrotation lane
 
 **Wave 42** *(blocked on Wave 41 completion)*
-- [ ] 03-13b-PLAN.md — Key rotation, the log key (D-14, KEY-08): root-signed log-key rotation and audit verify across it
+- [ ] 03-13b-PLAN.md — Key rotation, the log key (D-14, KEY-08): root-signed log-key rotation and audit verify across it (in eight slices; S1, the chain rule for the log and ops keys, done)
 
 **Wave 43** *(blocked on Wave 42 completion)*
 - [ ] 03-13c-PLAN.md — Key rotation, the ops key (D-14, KEY-08): root-signed ops-key rotation, the KRL and the server across it

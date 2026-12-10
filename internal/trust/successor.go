@@ -37,6 +37,10 @@ type SuccessorOptions struct {
 	// CAEmergency are the emergency replacements of compromised CA keys,
 	// one per role (03-13).
 	CAEmergency []CAEmergency
+	// LogRotate, when set, is the successor's new log key, its algorithm
+	// and custody; the builder derives the origin (03-13b). The ops key's
+	// field is 03-13c's.
+	LogRotate *KeyEntry
 }
 
 // CAEmergency is the emergency replacement of role's active CA key in one
@@ -60,8 +64,9 @@ type CARef struct {
 // carries prev's SHA-256 as prev, is issued at o.IssuedAt, names o.Roots at
 // o.Threshold as its root set, carries the SHA-256 of o.Policy and carries
 // o.InstallationID (prev's ID when prev has one, which the chain rule
-// requires; a fresh one or none when prev has none). Its ops and log keys
-// are prev's, unchanged, and so are its CA entries, except that each
+// requires; a fresh one or none when prev has none). Its ops key is prev's,
+// unchanged, and so is its log key unless o.LogRotate is set (below), and
+// so are its CA entries, except that each
 // o.CANext entry is added in state next, in generation order within its
 // role, and each o.CARetire reference, which must name a next entry of
 // prev, is retired (an abort; CA rotation, KEY-08, 03-12b). For each role
@@ -77,7 +82,10 @@ type CARef struct {
 // set, inserts Fresh as the active entry in generation order (the
 // emergency, 03-13); its role must be named once, in no other CA change, and
 // have a next entry to promote, and Fresh must be of the role and of a
-// generation the role does not have.
+// generation the role does not have. When o.LogRotate is set, the log entry
+// becomes its key, algorithm and custody with the origin LogOrigin derives
+// (03-13b); the log key in force is refused, and the chain rule refuses a
+// key prev holds anywhere or the successor adds for a CA.
 //
 // The result satisfies every rule of VerifySuccessor that does not involve
 // a signature (checkSuccessorChain, which the two share), and is refused
@@ -137,6 +145,13 @@ func BuildSuccessor(prev *Bundle, prevCanonical, prevPolicy []byte, o SuccessorO
 		fresh := *em.Fresh
 		fresh.State = "active"
 		next.CAs = insertCA(next.CAs, fresh)
+	}
+	if o.LogRotate != nil {
+		entry, err := rotatedLogEntry(prev, *o.LogRotate)
+		if err != nil {
+			return nil, err
+		}
+		next.Log = entry
 	}
 	// Structure first, as VerifySuccessor parses next before the chain
 	// check; then the chain rule the verifier enforces.

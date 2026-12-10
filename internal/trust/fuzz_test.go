@@ -199,6 +199,25 @@ func caFuzzModel(prev, next [3][]CAEntry, pool []string, prevHeld map[string]boo
 	return true
 }
 
+// onlineFuzzModel is the rule for the ops and log entries (03-13b), stated
+// on its own: each of the two entries, the ops entry first, is either
+// unchanged (changed false) or has a key that is none of prevAll, the keys
+// of the previous bundle, and none of taken, the keys the successor adds
+// elsewhere; a changed entry's key is then taken too, so the two entries
+// never change to one key.
+func onlineFuzzModel(changed [2]bool, keys [2]string, prevAll, taken map[string]bool) bool {
+	for i, k := range keys {
+		if !changed[i] {
+			continue
+		}
+		if prevAll[k] || taken[k] {
+			return false
+		}
+		taken[k] = true
+	}
+	return true
+}
+
 // FuzzCATransitions (03-12b): checkCATransitions agrees with the rule by
 // enumeration (caFuzzModel) on every pair of a previous bundle and a
 // successor's CA entries, and every successor it accepts validates. The
@@ -208,7 +227,12 @@ func caFuzzModel(prev, next [3][]CAEntry, pool []string, prevHeld map[string]boo
 // up to five entries of generations 2 to 8, any state, either custody;
 // keys drawn freely from the pool; a draining entry's end one second
 // before, at, one second after or a day after its role's switch floor,
-// 03-12e).
+// 03-12e). Two more bytes, read last, set the successor's ops and then log
+// entry (03-13b): 0 keeps the previous entry, so every earlier input keeps
+// its meaning; any other byte picks a key from the previous log key, the
+// previous ops key, root B and the pool, in custody software when bit 6 is
+// set and vtpm otherwise, and a log entry gets its key's origin. The rule
+// must then agree with caFuzzModel and onlineFuzzModel together.
 func FuzzCATransitions(f *testing.F) {
 	pool := make([]string, caFuzzPool)
 	for i := range pool {
@@ -286,6 +310,30 @@ func FuzzCATransitions(f *testing.F) {
 	// active, the next key (key 3) or a fresh one (key 7).
 	f.Add(seed(prevRole(0, [3]byte{2, 1, 3}), prevRole(1), prevRole(2), nextRole(2, 0, [3]byte{2, 0, 3}), nextRole(0, 1), nextRole(0, 2))) // emergency, the next key promoted
 	f.Add(seed(plain, nextRole(2, 0, [3]byte{2, 0, 7}), nextRole(0, 1), nextRole(0, 2)))                                                   // emergency, a fresh key
+
+	// The ops and log entries (03-13b): the last two bytes, ops then log.
+	// onlineKeys are the keys the bytes pick from: the golden log key, the
+	// golden ops key, root B (the golden roots, ops and log keys are every
+	// previous bundle's), then the pool. A seed's pool index i is byte 3+i.
+	golden := goldenBundle(f, policy)
+	onlineKeys := append([]string{golden.Log.Key, golden.OpsKey.Key, golden.Root.Keys[1].Key}, pool...)
+	origins := map[string]string{}
+	for _, k := range onlineKeys {
+		pub, err := ParseKey(k)
+		if err != nil {
+			f.Fatal(err)
+		}
+		origins[k] = LogOrigin(pub)
+	}
+	// swapToLog picks the golden log key in custody vtpm.
+	const swapToLog = 0x80
+
+	f.Add(seed(plain, nextRole(0, 0), nextRole(0, 1), nextRole(0, 2), []byte{0, 3 + 10}))                        // log rotation
+	f.Add(seed(plain, nextRole(0, 0), nextRole(0, 1), nextRole(0, 2), []byte{3 + 11, 0}))                        // ops rotation
+	f.Add(seed(plain, nextRole(0, 0), nextRole(0, 1), nextRole(0, 2), []byte{swapToLog, 1}))                     // ops/log swap
+	f.Add(seed(plain, nextRole(0, 0), nextRole(0, 1), nextRole(0, 2), []byte{0, 0x40}))                          // log key in new custody
+	f.Add(seed(plain, nextRole(0, 0, [3]byte{2, 1, 7}), nextRole(0, 1), nextRole(0, 2), []byte{0, 3 + 7}))       // log key added as a CA key too
+	f.Add(seed(plain, nextRole(2, 0, [3]byte{2, 0, 7}), nextRole(0, 1), nextRole(0, 2), []byte{3 + 12, 3 + 13})) // both rotate beside an emergency
 	f.Fuzz(func(t *testing.T, data []byte) {
 		in := &caFuzzInput{data: data}
 		held := map[string]bool{}
@@ -329,6 +377,20 @@ func FuzzCATransitions(f *testing.F) {
 				nextLists[r] = append(nextLists[r], entry(role, g))
 			}
 		}
+		// The ops and log entries (03-13b): a picked key, or nil for the
+		// previous entry.
+		online := func() *KeyEntry {
+			b := in.next()
+			if b == 0 {
+				return nil
+			}
+			e := KeyEntry{Key: onlineKeys[int(b&0x3f)%len(onlineKeys)], Alg: ssh.KeyAlgoECDSA256, Custody: "vtpm"}
+			if b&0x40 != 0 {
+				e.Custody = "software"
+			}
+			return &e
+		}
+		newOps, newLog := online(), online()
 		prev := goldenBundle(t, policy)
 		prev.CAs = slices.Concat(prevLists[0], prevLists[1], prevLists[2])
 		if err := prev.Validate(); err != nil {
@@ -338,10 +400,35 @@ func FuzzCATransitions(f *testing.F) {
 		// Version 2, so that a draining entry validates (03-12e).
 		next.Version, next.Prev = 2, SHA256Hex(mustCanonical(t, prev))
 		next.CAs = slices.Concat(nextLists[0], nextLists[1], nextLists[2])
+		if newOps != nil {
+			next.OpsKey = *newOps
+		}
+		if newLog != nil {
+			next.Log = LogEntry{Key: newLog.Key, Alg: newLog.Alg, Custody: newLog.Custody, Origin: origins[newLog.Key]}
+		}
 		err := checkCATransitions(prev, &next, goldenPolicy(t), goldenPolicy(t))
-		want := caFuzzModel(prevLists, nextLists, pool, held, switchEnds)
+		// The online model's inputs: the keys of the previous bundle, and
+		// the CA keys the successor adds, which are its CA keys the previous
+		// bundle does not hold (when caFuzzModel accepts).
+		prevAll := map[string]bool{prev.OpsKey.Key: true, prev.Log.Key: true}
+		for _, rk := range prev.Root.Keys {
+			prevAll[rk.Key] = true
+		}
+		taken := map[string]bool{}
+		for k := range held {
+			prevAll[k] = true
+		}
+		for _, ca := range next.CAs {
+			if !held[ca.Key] {
+				taken[ca.Key] = true
+			}
+		}
+		changed := [2]bool{next.OpsKey != prev.OpsKey, next.Log != prev.Log}
+		want := caFuzzModel(prevLists, nextLists, pool, held, switchEnds) &&
+			onlineFuzzModel(changed, [2]string{next.OpsKey.Key, next.Log.Key}, prevAll, taken)
 		if (err == nil) != want {
-			t.Fatalf("checkCATransitions = %v, the model accepts %t\nprev %+v\nnext %+v", err, want, prev.CAs, next.CAs)
+			t.Fatalf("checkCATransitions = %v, the model accepts %t\nprev %+v\nnext %+v\nops %+v -> %+v\nlog %+v -> %+v",
+				err, want, prev.CAs, next.CAs, prev.OpsKey, next.OpsKey, prev.Log, next.Log)
 		}
 		if err != nil && !errors.Is(err, ErrVersionChain) {
 			t.Fatalf("checkCATransitions = %v, want ErrVersionChain", err)

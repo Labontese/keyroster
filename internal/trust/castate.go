@@ -221,7 +221,9 @@ func RoleMaxTTL(p *Policy, role string) (uint64, bool) {
 // count of a role's changes is checked before any addition's own
 // conditions, so a role with two changes always reports the count. A
 // draining entry, once made, changes only in an emergency: its
-// trusted_until is immutable and it never becomes active again.
+// trusted_until is immutable and it never becomes active again. After the
+// CA roles it runs checkOnlineKeyTransitions, the rule for the ops and log
+// entries, on the same key sets (03-13b).
 // checkSuccessorChain runs it for the signer, every agent, audit, root
 // sign --prev and trust verify --prev; the client commands that only
 // verify a served bundle against the pins run no chain rule. prevPol and
@@ -259,7 +261,7 @@ func checkCATransitions(prev, next *Bundle, prevPol, nextPol *Policy) error {
 			return err
 		}
 	}
-	return nil
+	return checkOnlineKeyTransitions(prev, next, prevKeys, added)
 }
 
 // checkRoleTransition applies checkCATransitions's rule to one role. added
