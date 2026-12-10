@@ -27,6 +27,7 @@ import (
 	"github.com/Labontese/keyroster/internal/signer"
 	"github.com/Labontese/keyroster/internal/signerdb"
 	"github.com/Labontese/keyroster/internal/sshsig"
+	"github.com/Labontese/keyroster/internal/tlog"
 	"github.com/Labontese/keyroster/internal/trust"
 	"github.com/Labontese/keyroster/internal/wire"
 )
@@ -586,5 +587,63 @@ func TestDoctorSwitch(t *testing.T) {
 		if code != 0 || strings.Contains(out, "draining_key_still_usable") || strings.Contains(out, "draining_key_unchecked") {
 			t.Fatalf("doctor with an agent that no longer lists %s exited %d:\n%s", fp1, code, out)
 		}
+	})
+}
+
+// TestDoctorLogKeyInForce (03-13b): doctor checks the log under the log key
+// of the bundle in force, never under the ca_keys row. Someone who can
+// write signer.db replaces the recorded log key with their own and
+// re-signs the latest checkpoint with it, as in TestCheckTrustLogKeySwapped:
+// the log check alone would pass against that row, and doctor fails it.
+func TestDoctorLogKeyInForce(t *testing.T) {
+	t.Run("doctor_reads_log_key_in_force", func(t *testing.T) {
+		st, _ := bootstrapped(t)
+		if code, out := runSigner(t, "doctor", "--state-dir", st.dir); code != 0 || !strings.Contains(out, "OK log:") {
+			t.Fatalf("control: doctor exited %d:\n%s", code, out)
+		}
+		ctx := context.Background()
+		db, err := signerdb.Open(st.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes, err := db.LeafHashes(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, err := tlog.FromHashes(hashes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := tree.Root()
+		if err != nil {
+			t.Fatal(err)
+		}
+		attacker := newTestSigner(t)
+		origin := tlog.Origin(attacker.PublicKey())
+		ns, err := tlog.NewNoteSigner(origin, attacker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed, err := tlog.SignCheckpoint(tlog.Checkpoint{Origin: origin, Size: tree.Size(), Root: root}, ns)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WithTx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.Exec(`UPDATE ca_keys SET pubkey = ? WHERE role = 'log'`, attacker.PublicKey().Marshal()); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`UPDATE checkpoint SET note = ? WHERE size = ?`, signed, tree.Size())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		code, out := runSigner(t, "doctor", "--state-dir", st.dir)
+		if code != 1 || strings.Contains(out, "OK log:") {
+			t.Fatalf("doctor with the recorded log key and the checkpoint swapped exited %d, want 1 without OK log:\n%s", code, out)
+		}
+		requireLine(t, out, "FAIL log_mismatch:")
 	})
 }

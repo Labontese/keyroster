@@ -39,6 +39,14 @@ var (
 	ErrBundleKeys = errors.New("signer: bundle keys do not match the CA keys")
 	// ErrBundleInstall means a bundle cannot be installed on this state.
 	ErrBundleInstall = errors.New("signer: bundle refused")
+	// ErrBundleKeyUnavailable refuses a start (serve, recover-revocations)
+	// whose ops or log key of the bundle in force does not open in the
+	// backend, and an install-bundle, ca-rotate prepare or retire-key whose
+	// log key in force does not open (03-13b). It names the role, the
+	// generation and the fingerprint and wraps the backend's error, so a
+	// refused credential keeps its exit status; no other generation is
+	// tried.
+	ErrBundleKeyUnavailable = errors.New("bundle_key_unavailable")
 )
 
 // initRoles is the fixed role order of ca-init, ca-pubkeys.json and the
