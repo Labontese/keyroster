@@ -646,4 +646,19 @@ func TestDoctorLogKeyInForce(t *testing.T) {
 		}
 		requireLine(t, out, "FAIL log_mismatch:")
 	})
+	t.Run("doctor_no_bundle_ca_keys_log_row_edited", func(t *testing.T) {
+		// Before the genesis install the log key in force is generation 1,
+		// so the log check alone passes after an edit of the ca_keys log
+		// row; doctor still compares the row with generation 1.
+		s := newDoctorState(t)
+		if code, out := s.doctor(t); code != 0 {
+			t.Fatalf("control: doctor exited %d:\n%s", code, out)
+		}
+		s.exec(t, `UPDATE ca_keys SET pubkey = ? WHERE role = 'log'`, newTestSigner(t).PublicKey().Marshal())
+		code, out := s.doctor(t)
+		if code != 1 || !strings.Contains(out, "ca_keys log") {
+			t.Fatalf("doctor with the ca_keys log row edited and no bundle exited %d, want 1 naming ca_keys log:\n%s", code, out)
+		}
+		requireLine(t, out, "FAIL trust_mismatch:")
+	})
 }

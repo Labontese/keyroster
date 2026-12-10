@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/Labontese/keyroster/internal/keystore"
+	"github.com/Labontese/keyroster/internal/krl"
 	"github.com/Labontese/keyroster/internal/signerdb"
 	"github.com/Labontese/keyroster/internal/tlog"
 	"github.com/Labontese/keyroster/internal/trust"
@@ -31,18 +33,20 @@ type keyOpen struct {
 	location   string
 }
 
-// routeBackend is a genBackend that records how each key is opened and
-// refuses the fingerprints in refuse with the error given there, on both
+// routeBackend is a genBackend that records how each key is opened,
+// refuses the fingerprints in refuse with the error given there, and
+// reports the custody given in custody for those fingerprints, on both
 // routes (03-13b).
 type routeBackend struct {
 	*genBackend
-	rmu    sync.Mutex
-	opened []keyOpen
-	refuse map[string]error
+	rmu     sync.Mutex
+	opened  []keyOpen
+	refuse  map[string]error
+	custody map[string]keystore.Custody
 }
 
 func newRouteBackend(gb *genBackend) *routeBackend {
-	return &routeBackend{genBackend: gb, refuse: map[string]error{}}
+	return &routeBackend{genBackend: gb, refuse: map[string]error{}, custody: map[string]keystore.Custody{}}
 }
 
 func (b *routeBackend) note(o keyOpen, fp string) error {
@@ -52,18 +56,30 @@ func (b *routeBackend) note(o keyOpen, fp string) error {
 	return b.refuse[fp]
 }
 
+// as returns k, reporting the custody set for fp if there is one.
+func (b *routeBackend) as(k keystore.CAKey, err error, fp string) (keystore.CAKey, error) {
+	b.rmu.Lock()
+	defer b.rmu.Unlock()
+	if c, ok := b.custody[fp]; ok && err == nil {
+		return keyringKey{k, c}, nil
+	}
+	return k, err
+}
+
 func (b *routeBackend) Key(role keystore.Role, fp string) (keystore.CAKey, error) {
 	if err := b.note(keyOpen{role: role}, fp); err != nil {
 		return nil, err
 	}
-	return b.genBackend.Key(role, fp)
+	k, err := b.genBackend.Key(role, fp)
+	return b.as(k, err, fp)
 }
 
 func (b *routeBackend) KeyAt(role keystore.Role, generation uint32, fp, location string) (keystore.CAKey, error) {
 	if err := b.note(keyOpen{role: role, keyAt: true, generation: generation, location: location}, fp); err != nil {
 		return nil, err
 	}
-	return b.genBackend.KeyAt(role, generation, fp, location)
+	k, err := b.genBackend.KeyAt(role, generation, fp, location)
+	return b.as(k, err, fp)
 }
 
 // opens returns the recorded opens of role; reset forgets every one.
@@ -253,6 +269,57 @@ func TestOnlineKeyInForce(t *testing.T) {
 		}
 		if err := CheckTrust(ctx, e.db); err != nil {
 			t.Fatalf("CheckTrust: %v", err)
+		}
+	})
+	t.Run("log_key_in_force_reads_later_generation", func(t *testing.T) {
+		// What doctor checks the log under: generation 2 once a bundle
+		// naming it is in force, generation 1 before.
+		e := newGenEnv(t)
+		g := logGeneration(t, e, keystore.RoleLog, true)
+		pub, err := LogKeyInForce(ctx, e.db)
+		if err != nil || !bytes.Equal(pub.Marshal(), e.logKey().Marshal()) {
+			t.Fatalf("LogKeyInForce with generation 1 in force = %v, %v; want generation 1", pub, err)
+		}
+		putInForce(t, e, setLog(t, g))
+		pub, err = LogKeyInForce(ctx, e.db)
+		if err != nil || !bytes.Equal(pub.Marshal(), g.PublicKey) {
+			t.Fatalf("LogKeyInForce with generation 2 in force = %v, %v; want generation 2 %s", pub, err, fingerprintOfWire(g.PublicKey))
+		}
+	})
+	t.Run("krl_signed_by_later_ops_generation", func(t *testing.T) {
+		// The key the signer opened is the one that signs: a KRL it
+		// publishes verifies under the bundle in force (ops generation 2)
+		// and not under the same bundle naming generation 1. newGenEnv's
+		// state with an installation ID, without which no KRL is published.
+		fx := NewFixture(t, 1, 1)
+		fx.InstallationID = testInstallationID
+		e := &genEnv{fx: fx, dbPath: filepath.Join(t.TempDir(), "signer.db"), be: newGenBackend(fx)}
+		db, err := signerdb.Open(e.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		e.db = db
+		fx.Bootstrap(t, db, e.be, nil)
+		g := logGeneration(t, e, keystore.RoleOps, true)
+		putInForce(t, e, setOps(t, g))
+		s, err := e.start()
+		if err != nil {
+			t.Fatalf("start with ops generation 2 in force: %v", err)
+		}
+		if !s.republishIfDue(ctx) {
+			t.Fatal("the signer published no KRL")
+		}
+		got := s.GetKRL()
+		inForce, _ := installedDocs(t, e.db)
+		if _, err := krl.VerifyManifest(got.Manifest, got.Sig, got.KRL, inForce, e.fx.InstallationID, 0); err != nil {
+			t.Fatalf("the KRL does not verify under ops generation 2: %v", err)
+		}
+		old := *inForce
+		ops1 := e.fx.Roles[keystore.RoleOps].PublicKey()
+		old.OpsKey = trust.KeyEntry{Key: trust.FormatKey(ops1), Alg: ops1.Type(), Custody: inForce.OpsKey.Custody}
+		if _, err := krl.VerifyManifest(got.Manifest, got.Sig, got.KRL, &old, e.fx.InstallationID, 0); err == nil {
+			t.Fatal("the KRL verifies under ops generation 1")
 		}
 	})
 	t.Run("edited_ca_keys_row_refused", func(t *testing.T) {
@@ -459,12 +526,74 @@ func TestStartBundleKeyUnavailable(t *testing.T) {
 		}
 	})
 	t.Run("credential_refused_stays_wrapped", func(t *testing.T) {
-		e := newGenEnv(t)
-		rb := newRouteBackend(e.be)
-		rb.refuse[fpOfSigner(e.fx.Roles[keystore.RoleLog])] = fmt.Errorf("the card refused the PIN: %w", keystore.ErrCredentialRefused)
-		err := refusedStart(t, e, rb, false, "log", 1, fpOfSigner(e.fx.Roles[keystore.RoleLog]))
-		if !errors.Is(err, keystore.ErrCredentialRefused) {
-			t.Fatalf("the refusal %v does not wrap keystore.ErrCredentialRefused", err)
+		for _, tc := range []struct {
+			name     string
+			role     keystore.Role
+			recovery bool
+		}{
+			{"log", keystore.RoleLog, false},
+			{"ops", keystore.RoleOps, false},
+			{"recovery_log", keystore.RoleLog, true},
+			{"recovery_ops", keystore.RoleOps, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newGenEnv(t)
+				rb := newRouteBackend(e.be)
+				fp := fpOfSigner(e.fx.Roles[tc.role])
+				rb.refuse[fp] = fmt.Errorf("the card refused the PIN: %w", keystore.ErrCredentialRefused)
+				err := refusedStart(t, e, rb, tc.recovery, string(tc.role), 1, fp)
+				if !errors.Is(err, keystore.ErrCredentialRefused) {
+					t.Fatalf("the refusal %v does not wrap keystore.ErrCredentialRefused", err)
+				}
+			})
+		}
+	})
+	t.Run("custody_mismatch_is_bundle_keys", func(t *testing.T) {
+		// A key that opens but reports another custody than its row is a
+		// key-record mismatch, not a key that does not open.
+		for _, role := range []keystore.Role{keystore.RoleLog, keystore.RoleOps} {
+			e := newGenEnv(t)
+			rb := newRouteBackend(e.be)
+			rb.custody[fpOfSigner(e.fx.Roles[role])] = keystore.CustodyAgent
+			_, err := startWith(t, e, rb, false)
+			if !errors.Is(err, ErrBundleKeys) || errors.Is(err, ErrBundleKeyUnavailable) || !strings.Contains(err.Error(), "custody") {
+				t.Fatalf("start with the %s key reporting another custody = %v, want ErrBundleKeys naming custody, not bundle_key_unavailable", role, err)
+			}
+		}
+	})
+	t.Run("genesis_install_log_key_unopenable_refused", func(t *testing.T) {
+		// Before any bundle, the install opens generation 1 of the log key
+		// by generation, as every other path does.
+		fx := NewFixture(t, 1, 1)
+		db := newStateDB(t)
+		gb := newGenBackend(fx)
+		cas, err := InitCA(ctx, db, gb, "test", map[string]string{}, fx.Selection(), nil)
+		if err != nil {
+			t.Fatalf("InitCA: %v", err)
+		}
+		rb := newRouteBackend(gb)
+		fp := fpOfSigner(fx.Roles[keystore.RoleLog])
+		rb.refuse[fp] = errors.New("the key is not held")
+		leaves := leafCount(t, db)
+		b, bs, p, ps := SignDocs(t, fx.GenesisBundle(t, cas, fx.Policy()), fx.Policy(), fx.Root)
+		_, err = InstallBundle(ctx, db, rb, []string{fx.RootPin()}, 1, b, bs, p, ps, nil)
+		if !errors.Is(err, ErrBundleKeyUnavailable) || !strings.Contains(err.Error(), "generation 1") || !strings.Contains(err.Error(), fp) {
+			t.Fatalf("genesis install with the log key unopenable = %v, want bundle_key_unavailable naming generation 1 and %s", err, fp)
+		}
+		if n := leafCount(t, db); n != leaves {
+			t.Fatalf("%d leaves after the refusal, want %d", n, leaves)
+		}
+		if _, err := db.LatestBundle(ctx); !errors.Is(err, signerdb.ErrNoBundle) {
+			t.Fatalf("a bundle is stored after the refusal: %v", err)
+		}
+		opens := rb.opens(keystore.RoleLog)
+		if len(opens) == 0 {
+			t.Fatal("the genesis install opened no log key")
+		}
+		for _, o := range opens {
+			if !o.keyAt || o.generation != 1 {
+				t.Fatalf("the genesis install opened the log key as %+v, want KeyAt at generation 1", o)
+			}
 		}
 	})
 	t.Run("install_log_key_unopenable_refused", func(t *testing.T) {
@@ -494,19 +623,61 @@ func TestStartBundleKeyUnavailable(t *testing.T) {
 			t.Fatalf("retire-key = %v, want bundle_key_unavailable", err)
 		}
 	})
+	t.Run("retire_log_key_unopenable_keeps_draining_key", func(t *testing.T) {
+		// After a user CA switch, generation 1 of the user role drains and
+		// the backend still holds it: a retire-key refused for the log key
+		// removes nothing.
+		e := newGenEnv(t)
+		t0 := time.Now().UTC().Truncate(time.Second).Add(time.Minute)
+		g2 := e.mustPrepare(t, keystore.RoleUser)
+		if _, err := e.install(editedSuccessor(t, e.db, func(b *trust.Bundle) {
+			insertCA(b, nextEntry(t, g2))
+			b.IssuedAt = t0.Format(trust.TimeFormat)
+		}, nil, e.fx.Root)); err != nil {
+			t.Fatalf("ceremony 1: %v", err)
+		}
+		cp, _, err := e.db.LatestCheckpoint(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := switchDocs(t, e, t0, 20*time.Second, trust.RoleUser)
+		if _, _, err := InstallBundleWithPrevious(ctx, e.db, e.be, nil, 0, d[0], d[1], d[2], d[3], fixedClock(t0.Add(20*time.Second)), cp); err != nil {
+			t.Fatalf("the switch: %v", err)
+		}
+		draining := fpOfSigner(e.fx.Roles[keystore.RoleUser])
+		if !e.be.held(draining) {
+			t.Fatal("control: the backend does not hold the draining user key")
+		}
+		e.be.drop(t, keystore.RoleLog, 1)
+		leaves := e.leaves(t)
+		if _, err := RetireKeys(ctx, e.db, e.be, keystore.RoleUser); !errors.Is(err, ErrBundleKeyUnavailable) {
+			t.Fatalf("retire-key = %v, want bundle_key_unavailable", err)
+		}
+		if !e.be.held(draining) {
+			t.Fatal("the refused retire-key removed the draining user key")
+		}
+		if n := e.leaves(t); n != leaves {
+			t.Fatalf("%d leaves after the refusal, want %d", n, leaves)
+		}
+	})
 }
 
 // TestInstallStillRefusesKeyChange (03-13b): a successor that names a
 // stored later generation as its ops or log key passes the chain rule and
 // is still refused by the signer, by the generation change, with nothing
-// written; the signer starts on the old bundle.
+// written; the signer starts on the old bundle. A valid --previous (the
+// latest checkpoint) changes nothing.
 func TestInstallStillRefusesKeyChange(t *testing.T) {
+	ctx := context.Background()
 	for _, tc := range []struct {
-		name string
-		role keystore.Role
+		name     string
+		role     keystore.Role
+		previous bool
 	}{
-		{"log_key_change_refused", keystore.RoleLog},
-		{"ops_key_change_refused", keystore.RoleOps},
+		{"log_key_change_refused", keystore.RoleLog, false},
+		{"ops_key_change_refused", keystore.RoleOps, false},
+		{"log_key_change_with_previous_refused", keystore.RoleLog, true},
+		{"ops_key_change_with_previous_refused", keystore.RoleOps, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newGenEnv(t)
@@ -515,7 +686,27 @@ func TestInstallStillRefusesKeyChange(t *testing.T) {
 			if tc.role == keystore.RoleLog {
 				edit = setLog(t, g)
 			}
-			err := mustRefusedInstall(t, e, editedSuccessor(t, e.db, edit, nil, e.fx.Root), ErrBundleKeys)
+			docs := editedSuccessor(t, e.db, edit, nil, e.fx.Root)
+			var err error
+			if tc.previous {
+				leaves := e.leaves(t)
+				cp, _, cerr := e.db.LatestCheckpoint(ctx)
+				if cerr != nil {
+					t.Fatal(cerr)
+				}
+				_, _, err = InstallBundleWithPrevious(ctx, e.db, e.be, nil, 0, docs[0], docs[1], docs[2], docs[3], nil, cp)
+				if !errors.Is(err, ErrBundleKeys) {
+					t.Fatalf("install with a valid previous = %v, want %v", err, ErrBundleKeys)
+				}
+				if n := e.leaves(t); n != leaves {
+					t.Fatalf("%d leaves after the refusal, want %d", n, leaves)
+				}
+				if v, _ := e.db.LatestBundleVersion(ctx); v != 1 {
+					t.Fatalf("bundle version %d after the refusal, want 1", v)
+				}
+			} else {
+				err = mustRefusedInstall(t, e, docs, ErrBundleKeys)
+			}
 			if errors.Is(err, trust.ErrVersionChain) {
 				t.Fatalf("the chain rule refused the change: %v", err)
 			}
