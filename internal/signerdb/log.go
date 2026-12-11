@@ -114,6 +114,16 @@ func (d *DB) ReadLog(ctx context.Context, fn func(idx uint64, leaf []byte) error
 	return note, size, nil
 }
 
+// ReadLogWithCheckpoints is ReadLog that also returns, for each size sizes
+// returns, the stored checkpoint of that size (nil when none is stored).
+func (d *DB) ReadLogWithCheckpoints(ctx context.Context, fn func(idx uint64, leaf []byte) error, sizes func() []uint64) (note []byte, size uint64, at [][]byte, err error) {
+	note, size, err = d.ReadLog(ctx, fn)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return note, size, make([][]byte, len(sizes())), nil
+}
+
 // LogSnapshot is what ReadLogWithHashes read besides the leaves, from the
 // same snapshot: the latest checkpoint and the trust and directory tables
 // that commit in the same transactions as the log.

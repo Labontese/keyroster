@@ -1,6 +1,8 @@
 package audit
 
 import (
+	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -363,6 +365,56 @@ func mapIdents(fd *ast.FuncDecl) map[string]bool {
 		return true
 	})
 	return out
+}
+
+// sealLog is a memLog that can also read stored checkpoints by size, as
+// signerdb.DB can (03-13b): it records the sizes Export asks for.
+type sealLog struct {
+	memLog
+	asked []uint64
+}
+
+func (m *sealLog) ReadLogWithCheckpoints(ctx context.Context, fn func(uint64, []byte) error, sizes func() []uint64) ([]byte, uint64, [][]byte, error) {
+	note, size, err := m.ReadLog(ctx, fn)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	m.asked = sizes()
+	return note, size, make([][]byte, len(m.asked)), nil
+}
+
+// TestExportWithoutChangeUnchanged (03-13b): an export of a log that never
+// changes its log key is byte for byte the format before the seals, one
+// line per leaf and {"checkpoint":"<note>"} last, from a source that can
+// read stored checkpoints, which is asked for none.
+func TestExportWithoutChangeUnchanged(t *testing.T) {
+	r := rotationLog(t, true, 0)
+	n := len(r.leaves)
+	note := r.cpUnder(r.logKey, n)
+	var want strings.Builder
+	for i, leaf := range r.leaves {
+		line, err := exportLeafLine(uint64(i), leaf) //nolint:gosec // G115: test index
+		if err != nil {
+			t.Fatal(err)
+		}
+		want.Write(append(line, '\n'))
+	}
+	q, err := json.Marshal(string(note))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.WriteString(`{"checkpoint":` + string(q) + "}\n")
+	src := &sealLog{memLog: memLog{leaves: r.leaves, note: note}}
+	var got bytes.Buffer
+	if _, err := Export(context.Background(), &got, src); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != want.String() {
+		t.Fatalf("the export of a log without a change differs from the format before the seals:\n%s\nwant:\n%s", got.String(), want.String())
+	}
+	if len(src.asked) != 0 {
+		t.Fatalf("Export asked for the checkpoints of sizes %v of a log without a change", src.asked)
+	}
 }
 
 // TestExportCAGeneration (03-12): a ca_generation line renders the role,

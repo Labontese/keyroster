@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/Labontese/keyroster/internal/audit"
 	"github.com/Labontese/keyroster/internal/keystore"
 	"github.com/Labontese/keyroster/internal/krl"
 	"github.com/Labontese/keyroster/internal/signerdb"
@@ -718,4 +720,524 @@ func TestInstallStillRefusesKeyChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rawAppend appends one leaf of kind with body to e's log as a signer
+// writes it, without any signer code (03-13b): the leaf and the checkpoint
+// of its size, signed by key under key's own origin, and the rows extra
+// writes, in one transaction. It builds honest logs across a log-key change
+// as S6b's install will write them, and forged ones, alike.
+func rawAppend(t *testing.T, e *genEnv, key ssh.Signer, kind tlog.Kind, body []byte, extra func(tx *sql.Tx) error) {
+	t.Helper()
+	ctx := context.Background()
+	hashes, err := e.db.LeafHashes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := tlog.FromHashes(hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := tlog.MarshalLeaf(tlog.Leaf{Index: tree.Size(), TimeMicros: micros(time.Now()), Kind: kind, Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Append(tlog.HashLeaf(enc)); err != nil {
+		t.Fatal(err)
+	}
+	root, err := tree.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := tlog.Origin(key.PublicKey())
+	ns, err := tlog.NewNoteSigner(origin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := tlog.SignCheckpoint(tlog.Checkpoint{Origin: origin, Size: tree.Size(), Root: root}, ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if extra != nil {
+			if err := extra(tx); err != nil {
+				return err
+			}
+		}
+		if err := e.db.AppendLeaf(tx, tree.Size()-1, enc, tlog.HashLeaf(enc)); err != nil {
+			return err
+		}
+		return e.db.PutCheckpoint(tx, tree.Size(), signed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rawLogGeneration records the next log generation, a fresh key that e's
+// backend holds when held is true, with its row and its ca_generation
+// entry signed by by, and returns the row and the key.
+func rawLogGeneration(t *testing.T, e *genEnv, by ssh.Signer, held bool) (signerdb.CAGeneration, ssh.Signer) {
+	t.Helper()
+	k := newEd25519(t)
+	if held {
+		hold(e, k)
+	}
+	var latest uint32
+	for _, g := range e.gens(t) {
+		if g.Role == "log" {
+			latest = max(latest, g.Generation)
+		}
+	}
+	g := signerdb.CAGeneration{Role: "log", Generation: latest + 1, PublicKey: k.PublicKey().Marshal(), Alg: k.PublicKey().Type(),
+		Custody: string(keystore.CustodySoftware), CreatedAtMicros: time.Now().UnixMicro()}
+	body, err := (&tlog.CAGenerationBody{Role: g.Role, Generation: g.Generation, PublicKey: g.PublicKey, Alg: g.Alg, Custody: g.Custody}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAppend(t, e, by, tlog.KindCAGeneration, body, func(tx *sql.Tx) error { return e.db.InsertCAGenerationTx(tx, g) })
+	return g, k
+}
+
+// rawBundle logs the successor of the installed bundle, edited by edit,
+// with its row and its bundle_install entry signed by by.
+func rawBundle(t *testing.T, e *genEnv, by ssh.Signer, edit func(*trust.Bundle)) {
+	t.Helper()
+	d := editedSuccessor(t, e.db, edit, nil, e.fx.Root)
+	b, err := trust.ParseBundle(d[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := (&tlog.BundleInstallBody{BundleVersion: b.Version, Bundle: d[0], BundleSigs: d[1], Policy: d[2], PolicySigs: d[3]}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAppend(t, e, by, tlog.KindBundleInstall, enc, func(tx *sql.Tx) error {
+		return e.db.InsertBundle(tx, signerdb.StoredBundle{Version: b.Version, Bundle: d[0], BundleSigs: d[1], Policy: d[2], PolicySigs: d[3], InstalledAt: time.Now()})
+	})
+}
+
+// hold makes e's backend hold k.
+func hold(e *genEnv, k ssh.Signer) {
+	e.be.mu.Lock()
+	defer e.be.mu.Unlock()
+	e.be.keys[fpOfSigner(k)] = k
+}
+
+// refusalLeaf is the body of an entry that needs no row.
+func refusalLeaf(t *testing.T) []byte {
+	t.Helper()
+	b, err := (&tlog.RefusalBody{Reason: tlog.ReasonMalformed, Detail: "filler"}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// rotLog is a bootstrapped state whose log changes its log key as S6b's
+// install will write it (03-13b): keys[0] is generation 1, keys[j] the
+// key the j-th change installs at entry installs[j-1], whose
+// bundle_install entry the key before it signs (the seal).
+type rotLog struct {
+	e        *genEnv
+	keys     []ssh.Signer
+	installs []int
+}
+
+func newRotLog(t *testing.T) *rotLog {
+	t.Helper()
+	e := newGenEnv(t)
+	return &rotLog{e: e, keys: []ssh.Signer{e.fx.Roles[keystore.RoleLog]}}
+}
+
+func (r *rotLog) inForce() ssh.Signer { return r.keys[len(r.keys)-1] }
+
+// change prepares the next log generation and installs a successor naming
+// it, both entries signed by the key in force.
+func (r *rotLog) change(t *testing.T) {
+	t.Helper()
+	g, k := rawLogGeneration(t, r.e, r.inForce(), true)
+	r.installs = append(r.installs, r.e.leaves(t))
+	rawBundle(t, r.e, r.inForce(), setLog(t, g))
+	r.keys = append(r.keys, k)
+}
+
+// fill appends n entries under the key in force.
+func (r *rotLog) fill(t *testing.T, n int) {
+	t.Helper()
+	for range n {
+		rawAppend(t, r.e, r.inForce(), tlog.KindRefusal, refusalLeaf(t), nil)
+	}
+}
+
+// latestCP returns the latest stored checkpoint.
+func latestCP(t *testing.T, e *genEnv) []byte {
+	t.Helper()
+	cp, _, err := e.db.LatestCheckpoint(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+// storedCP returns the stored checkpoint of size n.
+func storedCP(t *testing.T, e *genEnv, n int) []byte {
+	t.Helper()
+	raw, err := sql.Open("sqlite", e.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	var cp []byte
+	if err := raw.QueryRow(`SELECT note FROM checkpoint WHERE size = ?`, n).Scan(&cp); err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+// signedBy signs the checkpoint of the first n stored leaves with key under
+// key's origin.
+func signedBy(t *testing.T, e *genEnv, key ssh.Signer, n int) []byte {
+	t.Helper()
+	hashes, err := e.db.LeafHashes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := tlog.FromHashes(hashes[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := tree.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns, err := tlog.NewNoteSigner(tlog.Origin(key.PublicKey()), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := tlog.SignCheckpoint(tlog.Checkpoint{Origin: tlog.Origin(key.PublicKey()), Size: tree.Size(), Root: root}, ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+// opensUnder reports whether the checkpoint note cp verifies under key.
+func opensUnder(cp []byte, key ssh.PublicKey) bool {
+	v, err := tlog.NewNoteVerifier(tlog.Origin(key), key)
+	if err != nil {
+		return false
+	}
+	_, err = tlog.OpenCheckpoint(cp, v)
+	return err == nil
+}
+
+// appendVia appends one entry through the running signer s.
+func appendVia(t *testing.T, s *Signer) {
+	t.Helper()
+	ctx := context.Background()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.logTx(ctx, func(tx *sql.Tx) error {
+		_, err := s.appendLocked(ctx, tx, tlog.Leaf{TimeMicros: micros(time.Now()), Kind: tlog.KindRefusal, Body: refusalLeaf(t)})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// exportOf exports e's log and returns the export and its checkpoint line.
+func exportOf(t *testing.T, e *genEnv) (string, audit.ExportLine, error) {
+	t.Helper()
+	var buf bytes.Buffer
+	if _, err := audit.Export(context.Background(), &buf, e.db); err != nil {
+		return "", audit.ExportLine{}, err
+	}
+	out := strings.TrimRight(buf.String(), "\n")
+	var line audit.ExportLine
+	if err := json.Unmarshal([]byte(out[strings.LastIndexByte(out, '\n')+1:]), &line); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String(), line, nil
+}
+
+// verifyExport runs audit verify over export under e's root pin.
+func verifyExport(t *testing.T, e *genEnv, export string) *audit.Report {
+	t.Helper()
+	rep, err := audit.Verify(strings.NewReader(export), audit.Options{Pins: []string{e.fx.RootPin()}, Threshold: 1})
+	if err != nil {
+		t.Fatalf("audit verify of the export: %v", err)
+	}
+	return rep
+}
+
+// TestLogKeyRotationRead (03-13b S6a): a signer starts on, checks, takes
+// --previous from and exports a log that changes its log key, under the
+// size rule: a checkpoint is verified under the log key of the bundle in
+// force after all but its last entry, so the seal (the checkpoint that
+// first covers a change) is the old key's and every later one the new
+// key's. Every checkpoint a signer walk accepts is verified under a key the
+// backend opened; a forged seal under a key it lacks is refused
+// bundle_key_unavailable with nothing written; export-log writes every seal
+// below the final size.
+func TestLogKeyRotationRead(t *testing.T) {
+	ctx := context.Background()
+	t.Run("start_on_rotated_log_signs_with_bundle_key", func(t *testing.T) {
+		r := newRotLog(t)
+		r.change(t)
+		r.fill(t, 1)
+		// Past the seal the old key is never needed: the start opens only
+		// the key in force, so it starts with the old key gone.
+		r.e.be.drop(t, keystore.RoleLog, 1)
+		rb := newRouteBackend(r.e.be)
+		s, err := startWith(t, r.e, rb, false)
+		if err != nil {
+			t.Fatalf("start on a rotated log one entry past the seal: %v", err)
+		}
+		for _, o := range rb.opens(keystore.RoleLog) {
+			if o.generation != 2 {
+				t.Fatalf("the start opened log generation %d, want only generation 2", o.generation)
+			}
+		}
+		if !bytes.Equal(s.LogPublicKey().Marshal(), r.keys[1].PublicKey().Marshal()) {
+			t.Fatal("the signer's log key is not the bundle's")
+		}
+		appendVia(t, s)
+		if cp := latestCP(t, r.e); !opensUnder(cp, r.keys[1].PublicKey()) || opensUnder(cp, r.keys[0].PublicKey()) {
+			t.Fatal("the next checkpoint is not signed by the bundle's log key alone")
+		}
+		export, _, err := exportOf(t, r.e)
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		if rep := verifyExport(t, r.e, export); !bytes.Equal(rep.CheckpointKey.Marshal(), r.keys[1].PublicKey().Marshal()) || rep.EndsAtChange {
+			t.Fatalf("audit names %s as the final checkpoint's signer (ends at change %t), want the new key", ssh.FingerprintSHA256(rep.CheckpointKey), rep.EndsAtChange)
+		}
+	})
+	t.Run("start_at_seal_opens_old_key", func(t *testing.T) {
+		r := newRotLog(t)
+		r.change(t)
+		rb := newRouteBackend(r.e.be)
+		s, err := startWith(t, r.e, rb, false)
+		if err != nil {
+			t.Fatalf("start at the seal: %v", err)
+		}
+		var gens []uint32
+		for _, o := range rb.opens(keystore.RoleLog) {
+			if !o.keyAt {
+				t.Fatalf("the start opened a log key as %+v, want KeyAt", o)
+			}
+			gens = append(gens, o.generation)
+		}
+		if !slices.Contains(gens, 1) || !slices.Contains(gens, 2) {
+			t.Fatalf("the start opened log generations %v, want 1 (the seal's) and 2 (in force)", gens)
+		}
+		// With the old key gone the seal cannot be checked: refused by
+		// name, nothing appended.
+		r.e.be.drop(t, keystore.RoleLog, 1)
+		leaves := r.e.leaves(t)
+		if _, err := startWith(t, r.e, r.e.be, false); !errors.Is(err, ErrBundleKeyUnavailable) || !strings.Contains(err.Error(), fpOfSigner(r.keys[0])) {
+			t.Fatalf("start at the seal with the old key gone = %v, want bundle_key_unavailable naming %s", err, fpOfSigner(r.keys[0]))
+		}
+		if n := r.e.leaves(t); n != leaves {
+			t.Fatalf("%d leaves after the refusal, want %d", n, leaves)
+		}
+		hold(r.e, r.keys[0])
+		appendVia(t, s)
+		if cp := latestCP(t, r.e); !opensUnder(cp, r.keys[1].PublicKey()) || opensUnder(cp, r.keys[0].PublicKey()) {
+			t.Fatal("the entry after the seal is not signed by the new key")
+		}
+	})
+	t.Run("previous_opened_by_size", func(t *testing.T) {
+		r := newRotLog(t)
+		r.fill(t, 1)
+		before := latestCP(t, r.e)
+		r.change(t)
+		seal := latestCP(t, r.e)
+		r.fill(t, 1)
+		after := latestCP(t, r.e)
+		install := func(previous []byte) error {
+			d := editedSuccessor(t, r.e.db, nil, nil, r.e.fx.Root)
+			_, _, err := InstallBundleWithPrevious(ctx, r.e.db, r.e.be, nil, 0, d[0], d[1], d[2], d[3], nil, previous)
+			return err
+		}
+		refused := func(name string, previous []byte) {
+			t.Helper()
+			leaves := r.e.leaves(t)
+			if err := install(previous); !errors.Is(err, ErrInstallPreviousInvalid) {
+				t.Fatalf("install with %s = %v, want install_previous_invalid", name, err)
+			}
+			if n := r.e.leaves(t); n != leaves {
+				t.Fatalf("%d leaves after the refusal, want %d", n, leaves)
+			}
+		}
+		// The size rule picks the old key up to the seal and the new key
+		// after it; the same roots under the other key are refused.
+		refused("a checkpoint before the change signed by the new key", signedBy(t, r.e, r.keys[1], r.installs[0]))
+		refused("the seal signed by the new key", signedBy(t, r.e, r.keys[1], r.installs[0]+1))
+		refused("a checkpoint after the seal signed by the old key", signedBy(t, r.e, r.keys[0], r.installs[0]+2))
+		for name, previous := range map[string][]byte{"before the change": before, "the seal": seal, "after the change": after} {
+			if err := install(previous); err != nil {
+				t.Fatalf("install with --previous %s: %v", name, err)
+			}
+		}
+	})
+	t.Run("doctor_on_rotated_log_ok", func(t *testing.T) {
+		r := newRotLog(t)
+		r.change(t)
+		check := func(when string) {
+			t.Helper()
+			pub, err := LogKeyInForce(ctx, r.e.db)
+			if err != nil || !bytes.Equal(pub.Marshal(), r.keys[1].PublicKey().Marshal()) {
+				t.Fatalf("LogKeyInForce %s = %v, %v; want the new key", when, pub, err)
+			}
+			if err := CheckLog(ctx, r.e.db, pub); err != nil {
+				t.Fatalf("CheckLog %s: %v", when, err)
+			}
+			if acc, err := LogDrain(ctx, r.e.db, pub); err != nil || acc == nil {
+				t.Fatalf("LogDrain %s = %v, %v", when, acc, err)
+			}
+		}
+		// Doctor reads, opens no key: the old key may be gone.
+		r.e.be.drop(t, keystore.RoleLog, 1)
+		check("at the seal")
+		sealSize := r.installs[0] + 1
+		honest := storedCP(t, r.e, sealSize)
+		r.e.exec(t, `UPDATE checkpoint SET note = ? WHERE size = ?`, signedBy(t, r.e, r.keys[1], sealSize), sealSize)
+		if err := CheckLog(ctx, r.e.db, r.keys[1].PublicKey()); !errors.Is(err, errLogMismatch) {
+			t.Fatalf("CheckLog with the seal signed by the new key = %v, want errLogMismatch", err)
+		}
+		r.e.exec(t, `UPDATE checkpoint SET note = ? WHERE size = ?`, honest, sealSize)
+		r.fill(t, 1)
+		check("after the seal")
+	})
+	t.Run("export_carries_seals", func(t *testing.T) {
+		r := newRotLog(t)
+		r.change(t)
+		r.fill(t, 1)
+		r.change(t)
+		r.fill(t, 1)
+		export, line, err := exportOf(t, r.e)
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		want := []string{string(storedCP(t, r.e, r.installs[0]+1)), string(storedCP(t, r.e, r.installs[1]+1))}
+		if !slices.Equal(line.Seals, want) {
+			t.Fatalf("the checkpoint line carries %d seals, want the stored checkpoints of sizes %d and %d in that order", len(line.Seals), r.installs[0]+1, r.installs[1]+1)
+		}
+		for j, s := range line.Seals {
+			if !opensUnder([]byte(s), r.keys[j].PublicKey()) {
+				t.Fatalf("seal %d is not the old key's", j)
+			}
+		}
+		if rep := verifyExport(t, r.e, export); !bytes.Equal(rep.CheckpointKey.Marshal(), r.keys[2].PublicKey().Marshal()) {
+			t.Fatal("audit does not name the third key as the final checkpoint's signer")
+		}
+	})
+	t.Run("export_ending_at_change_has_no_seal_entry", func(t *testing.T) {
+		r := newRotLog(t)
+		r.change(t)
+		export, line, err := exportOf(t, r.e)
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		if line.Seals != nil || strings.Contains(export[strings.LastIndexByte(strings.TrimRight(export, "\n"), '\n')+1:], `"seals"`) {
+			t.Fatalf("the export ending at the change carries seals: %v", line.Seals)
+		}
+		if rep := verifyExport(t, r.e, export); !rep.EndsAtChange || !bytes.Equal(rep.CheckpointKey.Marshal(), r.keys[0].PublicKey().Marshal()) {
+			t.Fatal("audit does not report the export as ending at the change, vouched for by the old key")
+		}
+		r.fill(t, 1)
+		r.change(t)
+		export, line, err = exportOf(t, r.e)
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		if want := []string{string(storedCP(t, r.e, r.installs[0]+1))}; !slices.Equal(line.Seals, want) {
+			t.Fatalf("the export ending at the second change carries %d seals, want only the first change's", len(line.Seals))
+		}
+		if rep := verifyExport(t, r.e, export); !rep.EndsAtChange {
+			t.Fatal("audit does not report the export as ending at the second change")
+		}
+	})
+	t.Run("export_missing_seal_refused", func(t *testing.T) {
+		r := newRotLog(t)
+		r.change(t)
+		r.fill(t, 1)
+		sealSize := r.installs[0] + 1
+		r.e.exec(t, `DELETE FROM checkpoint WHERE size = ?`, sealSize)
+		_, _, err := exportOf(t, r.e)
+		if err == nil || !strings.Contains(err.Error(), "log_key_change_unsealed") || !strings.Contains(err.Error(), fmt.Sprintf("size %d", sealSize)) ||
+			!strings.Contains(err.Error(), fmt.Sprintf("entry %d", r.installs[0])) {
+			t.Fatalf("export with the seal's row removed = %v, want log_key_change_unsealed naming entry %d and size %d", err, r.installs[0], sealSize)
+		}
+	})
+	// forged is a database rewritten by someone without the backend's keys:
+	// a predecessor bundle_install names a log key kF (generation 2, its row
+	// and ca_generation entry logged), and the bundle in force, naming
+	// generation 3 which the backend holds, is installed by an entry whose
+	// checkpoint, the latest, kF signs. Under the logged keys alone that seal
+	// verifies. heldF makes the backend hold kF: the twin that must pass.
+	forged := func(t *testing.T, heldF bool) *genEnv {
+		t.Helper()
+		e := newGenEnv(t)
+		k1 := e.fx.Roles[keystore.RoleLog]
+		gF, kF := rawLogGeneration(t, e, k1, heldF)
+		g3, _ := rawLogGeneration(t, e, k1, true)
+		rawBundle(t, e, k1, setLog(t, gF))
+		rawBundle(t, e, kF, setLog(t, g3))
+		return e
+	}
+	t.Run("forged_seal_refused_at_start", func(t *testing.T) {
+		twin := forged(t, true)
+		if _, err := startWith(t, twin, twin.be, false); err != nil {
+			t.Fatalf("twin with the seal's key held: %v", err)
+		}
+		e := forged(t, false)
+		leaves := e.leaves(t)
+		if _, err := startWith(t, e, e.be, false); !errors.Is(err, ErrBundleKeyUnavailable) {
+			t.Fatalf("start on a forged seal = %v, want bundle_key_unavailable", err)
+		}
+		if _, err := startWith(t, e, e.be, true); !errors.Is(err, ErrBundleKeyUnavailable) {
+			t.Fatalf("recovery start on a forged seal = %v, want bundle_key_unavailable", err)
+		}
+		if n := e.leaves(t); n != leaves {
+			t.Fatalf("%d leaves after the refusal, want %d", n, leaves)
+		}
+	})
+	t.Run("forged_seal_refused_at_install", func(t *testing.T) {
+		install := func(e *genEnv) error {
+			d := editedSuccessor(t, e.db, nil, nil, e.fx.Root)
+			_, _, err := InstallBundleWithPrevious(ctx, e.db, e.be, nil, 0, d[0], d[1], d[2], d[3], nil, nil)
+			return err
+		}
+		if err := install(forged(t, true)); err != nil {
+			t.Fatalf("twin with the seal's key held: %v", err)
+		}
+		e := forged(t, false)
+		leaves := e.leaves(t)
+		v, err := e.db.LatestBundleVersion(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := install(e); !errors.Is(err, ErrBundleKeyUnavailable) {
+			t.Fatalf("install over a forged seal = %v, want bundle_key_unavailable", err)
+		}
+		if got, _ := e.db.LatestBundleVersion(ctx); e.leaves(t) != leaves || got != v {
+			t.Fatal("the refused install wrote")
+		}
+	})
+	t.Run("forged_seal_refused_at_prepare", func(t *testing.T) {
+		twin := forged(t, true)
+		if _, err := twin.prepare(keystore.RoleUser, ""); err != nil {
+			t.Fatalf("twin with the seal's key held: %v", err)
+		}
+		e := forged(t, false)
+		leaves, rows := e.leaves(t), len(e.gens(t))
+		if _, err := e.prepare(keystore.RoleUser, ""); !errors.Is(err, ErrBundleKeyUnavailable) {
+			t.Fatalf("prepare over a forged seal = %v, want bundle_key_unavailable", err)
+		}
+		if e.leaves(t) != leaves || len(e.gens(t)) != rows || e.be.provisionCount() != 0 {
+			t.Fatal("the refused prepare wrote or created a key")
+		}
+	})
 }

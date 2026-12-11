@@ -1191,6 +1191,49 @@ func TestInstallBundlePreviousFlag(t *testing.T) {
 	})
 }
 
+// TestInstallBundlePreviousSeals (03-13b): the --previous reader accepts a
+// checkpoint line that carries the seals of an export across a log-key
+// change, without reading them, and still refuses any other extra key
+// (install_previous_invalid, as 03-12e made it).
+func TestInstallBundlePreviousSeals(t *testing.T) {
+	// withLastLine writes export with its checkpoint line rebuilt by edit
+	// from the line's quoted note.
+	withLastLine := func(t *testing.T, export string, edit func(quoted string) string) string {
+		t.Helper()
+		data, err := os.ReadFile(export) //nolint:gosec // G304: the test's own export file
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.SplitAfter(strings.TrimRight(string(data), "\n"), "\n")
+		last := lines[len(lines)-1]
+		const prefix = `{"checkpoint":`
+		if !strings.HasPrefix(last, prefix) || !strings.HasSuffix(last, "}") {
+			t.Fatalf("the export's last line is not a checkpoint line: %s", last)
+		}
+		lines[len(lines)-1] = edit(last[len(prefix):len(last)-1]) + "\n"
+		f := filepath.Join(t.TempDir(), "edited.jsonl")
+		if err := os.WriteFile(f, []byte(strings.Join(lines, "")), 0o600); err != nil { //nolint:gosec // G703: a fixed name in the test's temporary directory
+			t.Fatal(err)
+		}
+		return f
+	}
+	t.Run("install_previous_with_seals_read", func(t *testing.T) {
+		st, g, c, export := switchFlagState(t)
+		f := withLastLine(t, export, func(q string) string { return `{"checkpoint":` + q + `,"seals":[` + q + `]}` })
+		if code, out := installSwitch(t, st, g, c, "--previous", f); code != 0 || !strings.Contains(out, "installed bundle version 3") {
+			t.Fatalf("install-bundle --previous of a checkpoint line with seals exited %d:\n%s", code, out)
+		}
+	})
+	t.Run("install_previous_other_extra_key_refused", func(t *testing.T) {
+		st, g, c, export := switchFlagState(t)
+		f := withLastLine(t, export, func(q string) string { return `{"checkpoint":` + q + `,"witness":[` + q + `]}` })
+		code, out := installSwitch(t, st, g, c, "--previous", f)
+		if code == 0 || !strings.Contains(out, "install_previous_invalid") {
+			t.Fatalf("install-bundle exited %d, want install_previous_invalid:\n%s", code, out)
+		}
+	})
+}
+
 // softwareSwitchState is a state directory initialised by ca-init with the
 // software backend, with the user CA switched (03-12e): genesis, a
 // generation-2 user key file placed at a low work factor and selected by
