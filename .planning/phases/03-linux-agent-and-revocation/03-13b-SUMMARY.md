@@ -10,7 +10,7 @@ affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
   tasks: 6         # S1, S2, S4, S3, S6a and S6h of 10
-  commits: 12      # git rev-list --count 4baf21e..HEAD on the S6h branch with this record: S1, S2, S4, S3 and S6a as merged, the toolchain pin (#138), S6h's RED, GREEN and first record, the second round's RED and GREEN, and this record
+  commits: 13      # git rev-list --count 4baf21e..HEAD on the S6h branch with this record: S1, S2, S4, S3 and S6a as merged, the toolchain pin (#138), S6h's RED, GREEN and first record, the second round's RED, GREEN and record, and the final runs' record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -727,7 +727,7 @@ go.sum are unchanged.
 Base: `296f420a887f6cda0af9c8def71a5a9bd42c9b9f` (origin/main, PR #140, which holds S1, S2,
 S4, S3 and S6a). Branch `p03/13b-s6h-handover-entry`. Commits: RED 432ad28, GREEN 273acc6,
 the first record 6c0e247; then a second round, RED 706621d and GREEN f7e5534 (each key a
-canonical plain key), and this record.
+canonical plain key), its record a2381ad, and the record of the final runs.
 
 **What changed.** Before S6h no leaf kind recorded the handover of a log-key change, and
 audit verify refused kind 17 as a kind it has no check for. Nothing writes the entry yet:
@@ -865,3 +865,12 @@ leaf.go equal before and after each; none survived; each kill is an assertion):
 Changed lines (committed, against `296f420`, before this record): code and tests 8 files,
 491 insertions, 10 deletions, of which the tests 362 insertions and 5 deletions. go.mod and
 go.sum are unchanged.
+
+**Final runs** on a2381ad, each alone; the commit after it changes only this record. The
+plan's verify command exited 0: go vet and gofmt clean; TestLogKeyHandoverBody,
+TestFormatRegistry and TestLeafCertificates in internal/tlog and TestVerifyLogKeyRotation in
+internal/audit passed with -race; FuzzDecodeLeaf (425 corpus inputs) and FuzzVerifyExport
+(534) ran 60 seconds each without a failure and left no file under internal/tlog/testdata or
+internal/audit/testdata; the full `go test -race -count=1 -timeout 15m ./...` passed in 36
+packages, with 9 packages without tests and none failing. golangci-lint for GOOS linux,
+windows and darwin: 0 issues each.
