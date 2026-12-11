@@ -5,12 +5,12 @@ subsystem: trust
 tags: [log-key-rotation, chain-rule, key-rotation, signer, audit]
 status: in-progress
 requires: [03-13]
-provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals]
+provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint)]
 affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
-  tasks: 5         # S1, S2, S4, S3 and S6a of 10
-  commits: 14      # git rev-list --count 4baf21e..HEAD on the S6a branch with this record: S1, S2, S4 and S3 as merged, the toolchain pin (#138), S6a's three first commits and their record, the plan amendment, the rework's three commits and this record
+  tasks: 6         # S1, S2, S4, S3, S6a and S6h of 10
+  commits: 9       # git rev-list --count 4baf21e..HEAD on the S6h branch with this record: S1, S2, S4, S3 and S6a as merged, the toolchain pin (#138), S6h's RED and GREEN and this record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -721,3 +721,120 @@ Changed lines (committed, against `afcb3b4`, before this record): 15 files, 1,74
 114 deletions; code and tests 11 files, 1,460 insertions, 63 deletions (1,387 changed lines
 at the rework's RED commit), of which the tests 962 insertions and 1 deletion. go.mod and
 go.sum are unchanged.
+
+## S6h: tlog and audit verify know the log_key_handover entry
+
+Base: `296f420a887f6cda0af9c8def71a5a9bd42c9b9f` (origin/main, PR #140, which holds S1, S2,
+S4, S3 and S6a). Branch `p03/13b-s6h-handover-entry`. Commits: RED 432ad28, GREEN 273acc6,
+then this record.
+
+**What changed.** Before S6h no leaf kind recorded the handover of a log-key change, and
+audit verify refused kind 17 as a kind it has no check for. Nothing writes the entry yet:
+S6b's install will, right after the bundle_install entry of a change.
+- **Leaf kind 17, `log_key_handover`** (`KindLogKeyHandover`, `LogKeyHandoverBody`,
+  internal/tlog/leaf.go). The body is the version of the trust bundle whose install changed
+  the log key (uint64), then the old and the new log key in SSH wire encoding, each
+  uint16-length-prefixed and at most 8 KiB. The encoder and the strict decoder refuse a key
+  that does not parse, two keys that are equal (compared as parsed keys), and short or
+  trailing bytes; decode-then-encode reproduces the input. `Kind.valid` accepts 17, and
+  docs/format-registry.md lists it in use (03-13b) and names 18 as the next free kind. It
+  records no certificate (`LeafCertificates`' default).
+- **audit verify** (`logKeysBySize.checkHandover`, internal/audit/verify.go) accepts the
+  entry only at index i+1 after the bundle_install entry at index i of the last log-key
+  change, naming that bundle's version, the log key in force before it and the one it
+  installs. Anything else is `log_key_handover_invalid`, naming the entry and, for a wrong
+  version or wrong keys, what the entry names and what the change is. It does not demand the
+  entry after a change. The size rule, the seal checks, `Report.CheckpointKey`,
+  `Report.EndsAtChange` and the lines of `keyroster audit verify` are unchanged;
+  `Report.Counts` counts the kind, so `--json`'s kind counts name it.
+- **export** (`decodeLeaf`, internal/audit/export.go) renders `handover_bundle_version`,
+  `old_log_key_fingerprint` and `new_log_key_fingerprint`. These names are outside
+  `boundKeys`, and the version is not named `bundle_version`, which verify binds to
+  bundle_install lines and the restore runbook greps. Verify binds every rendered field by
+  requiring a log_key_handover line to be byte for byte the line Export writes for its leaf
+  (`checkForgetFields`, as for host_forget and the issuance kinds).
+- No kind switch outside internal/tlog and internal/audit changed. The signer's walks
+  (`rebuildLogFromWith`, `CheckTrust`) have no default that refuses a kind, the host, probe
+  and machine indexes and `revokedEntriesOf` ignore kind 17, and cmd/keyroster builds its
+  `--json` counts from `Report.Counts`; so a walk reads the entry as an entry that writes no
+  row (by reading the code; no signer test logs the entry, see UNVERIFIED).
+
+**Tests.**
+- TestLogKeyHandoverBody (new, internal/tlog/leaf_test.go): round trip, the layout, a
+  trailing byte, a cut body through DecodeLeaf, `equal_keys_refused`,
+  `key_does_not_parse_refused` (junk, empty, truncated and with a trailing byte, old or new
+  key), `short_or_trailing_bytes_refused` (every prefix, a trailing byte, a trailing key)
+  and `kind_name` (17, `log_key_handover`, valid; a kind-17 leaf with a refusal body is
+  refused).
+- TestFormatRegistry with the registry's kind-17 row, and `every_kind_is_classified` with
+  kind 17 as carrying no certificate.
+- TestVerifyLogKeyRotation (internal/audit/logkey_test.go) gains:
+  - `handover_after_change_verifies`: an export ending at the handover and one past it
+    verify under the new key with the old key's seal; the report names the new key and
+    counts one `log_key_handover`; every size verifies as a Previous; a second change with
+    its own handover counts two.
+  - `handover_misplaced_refused`: as the first entry; after a bundle_install that changes no
+    log key; after an issuance that follows the change; after the change's own handover.
+    Each twin without the misplaced entry verifies.
+  - `handover_wrong_version_refused` (v1 and v3 for a change to v2) and
+    `handover_wrong_keys_refused` (`swapped`, `third_old`, `third_new`).
+  - `handover_line_fields_bound`: the export with the version, the old key's fingerprint or
+    the new key's fingerprint edited on the handover's line is refused, naming the line.
+- FuzzDecodeLeaf and FuzzVerifyExport each gain a seed holding the entry; FuzzVerifyExport's
+  seed is checked to verify.
+
+**RED** (432ad28). The tlog and audit test packages do not build: the tests name
+`KindLogKeyHandover`, `LogKeyHandoverBody` and `DecodeLogKeyHandoverBody`, which do not
+exist before the change. No test could use the kind without them: `MarshalLeaf` refuses
+kind 17 before the change, so even a hand-built leaf could only be refused as malformed, and
+TestLogKeyHandoverBody tests the new exported type itself. The red is therefore a build
+error, for all four required tests alike.
+
+**GREEN** (273acc6, no test changed). TestLogKeyHandoverBody, TestFormatRegistry,
+TestLeafCertificates, TestRecoveryBody and TestHostForgetBody in internal/tlog, and
+TestVerifyLogKeyRotation in internal/audit, passed with -race; so did the whole of
+internal/tlog, internal/audit and cmd/keyroster.
+
+**Mutants** (the plan's five, on 273acc6, never committed; the sha256 of verify.go and
+leaf.go equal before and after each; none survived; each kill is an assertion):
+1. the entry accepted at any index (`s[j].size != index+1` dropped, only "no change yet"
+   kept): `handover_misplaced_refused` (the handover after an issuance that follows the
+   change).
+2. its version not compared: `handover_wrong_version_refused`.
+3. its keys not compared: `handover_wrong_keys_refused/swapped`, `/third_old` and
+   `/third_new`.
+4. the decoder accepting two equal keys (the equality test made false):
+   TestLogKeyHandoverBody/`equal_keys_refused`.
+5. its rendered version left unbound (log_key_handover dropped from `checkForgetFields`'
+   exact-line kinds): `handover_line_fields_bound`.
+
+**UNVERIFIED.**
+- No signer writes the entry (S6b), so every log holding it is built by the tests; that a
+  signer walk reads it as an entry that writes no row holds by reading the code.
+- A verifier from before S6h refuses an export holding the entry ("not verifiable by this
+  version"); that follows from its kind switch and is not run.
+- The `err != nil` branches after `DecodeLogKeyHandoverBody` in Verify and in `decodeLeaf`
+  cannot be reached: DecodeLeaf has already decoded the body strictly.
+
+**Deviations.**
+1. Two existing assertions changed, in the RED commit: the lists of
+   kinds not in use in `TestRecoveryBody/kinds_are_a_set` and
+   `TestHostForgetBody/kinds_are_a_set` (internal/tlog/leaf_test.go) name 18 instead of 17,
+   with their comments. They pin the kinds not in use, and `MarshalLeaf` checks only
+   `Kind.valid`, so any valid kind 17 fails them (a probe that only made 17 valid, run and
+   restored before the RED commit: "MarshalLeaf accepted kind 17" in both). The same lists
+   moved when kinds 12, 13 and 14 came into use.
+2. `FuzzDecodeLeaf`'s body switch gains the kind's case, and kind 17 joins its seed loop's
+   kind list, beside the seed the plan asks for: the switch refuses any kind it has no case
+   for, so a kind-17 seed would fail it. The plan's sentence that every existing test passes
+   unchanged now names these three.
+3. docs/format-registry.md, whose row TestFormatRegistry pins, went into the RED commit.
+4. Mutant 5's single line unbinds every rendered field of the handover's line, not the
+   version alone: the line is bound as a whole. Mutant 4's first form, `if false`, did not
+   compile (an unused import); the form run was the equality test followed by `&& false`.
+5. The decoder compares the two keys as parsed keys, so two encodings of one key are equal;
+   audit verify compares each key's bytes with the canonical encoding of the change's key.
+
+Changed lines (committed, against `296f420`, before this record): 9 files, 392 insertions,
+11 deletions; code and tests 8 files, 390 insertions, 10 deletions, of which the tests 266
+insertions and 5 deletions. go.mod and go.sum are unchanged.
