@@ -435,7 +435,7 @@ func CheckLog(ctx context.Context, db *signerdb.DB, logKey ssh.PublicKey) error 
 	if err != nil {
 		return fmt.Errorf("signer: log key: %w", err)
 	}
-	_, _, _, err = rebuildLogFromWith(ctx, db, v, rebuildOptions{loggedKeys: true})
+	_, _, _, err = rebuildLogFrom(ctx, db, v)
 	return err
 }
 
@@ -540,9 +540,12 @@ func CheckTrust(ctx context.Context, db *signerdb.DB) error {
 // tables checkLogCovers compares with them from one snapshot
 // (signerdb.ReadLogWithHashes), so a leaf the signer appends meanwhile
 // cannot make a healthy log look inconsistent (doctor runs against a live
-// signer).
+// signer). It is the read-only walk of doctor (CheckLog), which holds no
+// backend: a checkpoint the size rule gives to an earlier log key is
+// verified under the key the logged bundle names (rebuildOptions.loggedKeys,
+// 03-13b).
 func rebuildLogFrom(ctx context.Context, db *signerdb.DB, v note.Verifier) (*tlog.Log, uint64, loggedInstalls, error) {
-	return rebuildLogFromWith(ctx, db, v, rebuildOptions{})
+	return rebuildLogFromWith(ctx, db, v, rebuildOptions{loggedKeys: true})
 }
 
 // rebuildLogFromWith is rebuildLogFrom with opts (03-12e). With opts.drain
