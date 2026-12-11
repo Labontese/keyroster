@@ -2,6 +2,8 @@ Successor of trust bundle v2, sha256 2c8ad2efd6281133eca549cc551b4593cc86ca2d7e8
 CA user gen 1 SHA256:UldozjhLRtMxFfVP9NKV++9jn3fXpWdh/Z6cBNjeyeg: active -> draining, trusted until 2026-10-08T12:05:00Z; install by 2026-10-08T00:00:00Z (advice)
 CA user gen 2 SHA256:/IOzXQlPE0KazWYL6P2934TM/0zU3Xn7KJQODwX4v6Q: next -> active
 Root set: unchanged
+Log key change: unchanged
+Ops key change: unchanged
 Trust bundle version 3, issued 2026-10-07T00:00:00Z
   prev:          2c8ad2efd6281133eca549cc551b4593cc86ca2d7e81eff66e10df7fb7b54685
   policy sha256: d18c6893440b8becc2e13548fe04dfeba6ed0d7d2e7a90e9b24b29ff6f654c63

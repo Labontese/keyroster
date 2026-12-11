@@ -3,8 +3,8 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Linux Agent and Revocation
 status: executing
-stopped_at: "03-13b-PLAN.md slice S1 of 8 done (the chain rule for the log and ops keys)"
-last_updated: "2026-12-10T15:24:28.000Z"
+stopped_at: "03-13b-PLAN.md slices S1 and S2 of 8 done (the chain rule for the log and ops keys; the log and ops lines of the ceremony output)"
+last_updated: "2026-12-10T17:04:02.000Z"
 last_activity: 2026-10-24
 last_activity_desc: Phase 03 execution started
 state_head: cd1c98795c963feba8894048b12d113b32caecb8

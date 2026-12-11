@@ -645,10 +645,10 @@ func runRootSign(_ context.Context, args []string, stdout, stderr io.Writer) err
 	hash := rootceremony.BundleHash(bundle)
 	if prev != nil {
 		_, _ = io.WriteString(stdout, successorHeader(prev, prevBundle, b))
-		// What the successor does to the CA entries and the root set,
-		// before the summary (03-12b), with the policy in force and the
-		// successor's (03-12e2).
-		_, _ = io.WriteString(stdout, rootceremony.CAChanges(prev, b, policyOrNil(prevPolicy), pol)+rootceremony.RootSetLine(prev, b))
+		// What the successor does to the CA entries, the root set and the
+		// log and ops keys, before the summary (03-12b, 03-13b), with the
+		// policy in force and the successor's (03-12e2).
+		_, _ = io.WriteString(stdout, rootceremony.CAChanges(prev, b, policyOrNil(prevPolicy), pol)+rootceremony.RootSetLine(prev, b)+rootceremony.LogKeyLine(prev, b)+rootceremony.OpsKeyLine(prev, b))
 		if prev.Root.Threshold == 1 {
 			_, _ = io.WriteString(stderr, threshold1Warning)
 		}

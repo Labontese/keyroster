@@ -174,3 +174,45 @@ func RootSetLine(prev, next *trust.Bundle) string {
 	}
 	return fmt.Sprintf("Root set: CHANGED (added %d, removed %d)\n", added, removed)
 }
+
+// LogKeyLine is the log-key line of a successor (03-13b): "Log key change:
+// unchanged" when prev's and next's log entries hold the same key, alg and
+// custody, else
+//
+//	Log key change: CHANGED <old fingerprint> -> <new fingerprint>, new origin <origin>
+//
+// and, where the key stays but its alg or custody differs, the change
+// after the fingerprints. The prefix is one no Summary line starts with, so
+// one grep finds the line.
+func LogKeyLine(prev, next *trust.Bundle) string {
+	return onlineKeyLine("Log key change: ", prev.Log.Key, prev.Log.Alg, prev.Log.Custody, next.Log.Key, next.Log.Alg, next.Log.Custody, ", new origin "+next.Log.Origin)
+}
+
+// OpsKeyLine is the ops-key line of a successor (03-13b), as LogKeyLine
+// prints the log key's, with the prefix "Ops key change: " and no origin.
+func OpsKeyLine(prev, next *trust.Bundle) string {
+	return onlineKeyLine("Ops key change: ", prev.OpsKey.Key, prev.OpsKey.Alg, prev.OpsKey.Custody, next.OpsKey.Key, next.OpsKey.Alg, next.OpsKey.Custody, "")
+}
+
+// onlineKeyLine renders one key line. suffix ends a CHANGED line.
+func onlineKeyLine(prefix, oldKey, oldAlg, oldCustody, newKey, newAlg, newCustody, suffix string) string {
+	if oldKey == newKey && oldAlg == newAlg && oldCustody == newCustody {
+		return prefix + "unchanged\n"
+	}
+	oldFP, _ := describe(oldKey)
+	newFP, _ := describe(newKey)
+	var w strings.Builder
+	fmt.Fprintf(&w, "%sCHANGED %s -> %s", prefix, oldFP, newFP)
+	if oldKey == newKey {
+		// The same key under another alg or custody still changes what
+		// the verifiers hold, so the root holders see what differs.
+		if oldAlg != newAlg {
+			fmt.Fprintf(&w, ", alg %s -> %s", oldAlg, newAlg)
+		}
+		if oldCustody != newCustody {
+			fmt.Fprintf(&w, ", custody %s -> %s", oldCustody, newCustody)
+		}
+	}
+	w.WriteString(suffix + "\n")
+	return w.String()
+}

@@ -5,11 +5,11 @@ subsystem: trust
 tags: [log-key-rotation, chain-rule, key-rotation]
 status: in-progress
 requires: [03-13]
-provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor]
+provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output]
 affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
-  tasks: 1         # S1 of 8
+  tasks: 2         # S1 and S2 of 8
   commits: 4       # git rev-list --count 4baf21e..HEAD with this record: the plan, RED, GREEN and this record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
@@ -117,3 +117,58 @@ None survived, so no test was added after GREEN.
 Changed lines (committed, against the base, before this record): 8 files, 833 insertions,
 22 deletions; without the plan file 7 files, 465 insertions, 9 deletions. go.mod and go.sum
 are unchanged.
+
+## S2: the log and ops lines of the ceremony output
+
+Base: `1377a64f6e74eeb553be0c0ad155459d8d61047c` (origin/main, PR #135, which holds S1).
+Branch `p03/13b-s2-ceremony-lines`. One code commit (3477da8), then this record.
+
+**What changed.** `rootceremony.LogKeyLine` and `rootceremony.OpsKeyLine` sit beside
+`RootSetLine`. `root sign --prev` and `trust verify --prev` print them right after the
+root-set line.
+- `Log key change: unchanged` or `Log key change: CHANGED <old fp> -> <new fp>, new origin
+  <origin>`; `Ops key change: ` likewise, without the origin.
+- A key that stays under another alg or custody counts as changed, and the line adds
+  `, alg A -> B` or `, custody A -> B` after the two (equal) fingerprints.
+- Both prefixes are ones no `Summary` line starts with, so one grep finds each line.
+  Genesis output is unchanged.
+- Today no honest successor changes either key, so every successor ceremony reads
+  `unchanged` on both lines. 03-13b S7 and 03-13c add the flags that change a key.
+
+`checkInvariants` (ceremony_golden_test.go) requires one line of each prefix in a
+successor output, after `Root set: ` and before `Trust bundle version`, and none in genesis
+output.
+
+**Tests.**
+- TestLogKeyLine and TestOpsKeyLine: `unchanged`, `changed`, `same_key_other_custody`.
+- TestCeremonyGolden green on all 20 cases (no golden added).
+- TestCeremonyKeyLineInvariants: the committed `successor_unchanged` goldens, root sign and
+  trust verify, pass `checkInvariants`; each fails it with one error naming the line when
+  the log line or the ops line is missing, when the ops line is doubled and when the log
+  line stands before the root-set line; a genesis output holding a line fails.
+- TestExportedAPI lists the two new exported names.
+
+**Goldens.** Regenerated with `-update-golden` on TestCeremonyGolden only, and each diff
+read: 18 files, 36 added lines, none removed; every hunk is the two lines between the
+root-set line and the `Trust bundle version` line; both genesis goldens are untouched.
+
+**Verify** (the plan's command with B = `1377a64`): exit 0. internal/rootceremony passed in
+26 s and cmd/keyroster in 290 s, both with `-race`; the golden checks of the command
+counted 18 files, 0 removed and 36 added lines.
+
+**Deviations.**
+1. `internal/rootceremony/imports_test.go` is outside S2's file list. TestExportedAPI pins
+   the package's exported names exactly, so the two new exported line functions needed the
+   file. The orchestrator approved the addition; the plan's `files_modified` and task S2's
+   `<files>` line name it now.
+2. `checkInvariants` takes a small interface (`invariantT`) instead of `*testing.T`, so
+   TestCeremonyKeyLineInvariants can record what it reports. `*testing.T` still satisfies
+   it, and no existing assertion changed.
+3. Tests beyond the plan: `same_key_other_alg` in both line tests, and the doubled,
+   misplaced and genesis leaves of TestCeremonyKeyLineInvariants.
+4. Some repo-bound Go test code and edits were appended with shell heredocs or small
+   scripts instead of the Write and Edit tools. The files hold no carriage return.
+
+Changed lines (committed, against the base, before this record): 24 files, 292 insertions,
+10 deletions; the 18 goldens account for 36 of the insertions. go.mod and go.sum are
+unchanged.
