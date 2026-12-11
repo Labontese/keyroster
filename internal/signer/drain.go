@@ -8,6 +8,8 @@ import (
 	"math"
 	"time"
 
+	"golang.org/x/mod/sumdb/note"
+
 	"github.com/Labontese/keyroster/internal/keystore"
 	"github.com/Labontese/keyroster/internal/krl"
 	"github.com/Labontese/keyroster/internal/serial"
@@ -64,8 +66,9 @@ func (n DrainNote) String() string {
 // InstallBundleWithPrevious verifies a trust bundle and its policy and
 // installs them (KEY-07), as InstallBundle documents, and binds a switch
 // (03-12e). previous, when not nil, is the checkpoint note of an
-// export-log file kept off the box: it must verify with the log key, cover
-// at least one entry and be extended by this log, whether or not the
+// export-log file kept off the box: it must verify with the log key the
+// size rule picks for its size (03-13b), opened through be, cover at least
+// one entry and be extended by this log, whether or not the
 // install is a switch. An install is a switch when the bundle has a
 // draining CA entry that the installed bundle does not have as draining;
 // a switch needs previous, and each newly draining entry's trusted_until
@@ -136,17 +139,10 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 	if err != nil {
 		return nil, nil, err
 	}
-	// The install's log walk feeds the drain scan, and checks previous
-	// once it knows the log's size (03-12e).
-	opts := rebuildOptions{drain: true}
-	if previous != nil {
-		cp, err := openPrevious(logKey, previous)
-		if err != nil {
-			return nil, nil, err
-		}
-		opts.previous = &cp
-	}
-	lw, err := newLogWriterWith(ctx, db, logKey, clock, opts)
+	// The install's log walk feeds the drain scan, and opens and checks
+	// previous once it knows the log's size and its log keys (03-12e,
+	// 03-13b); an earlier log key previous needs opens through be.
+	lw, err := newLogWriterWith(ctx, db, logKey, clock, rebuildOptions{drain: true, previous: previous, keys: be})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -227,18 +223,24 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 }
 
 // openPrevious opens previous, the checkpoint note of an export-log file,
-// with the log key: it must verify and cover at least one entry, since a
+// under the log key the size rule picks for the size it claims (at,
+// 03-13b): it must verify and cover at least one entry, since a
 // checkpoint of the empty log is extended by every log and proves nothing
-// (03-12e). That the log extends it is the install's log walk's check.
-func openPrevious(logKey keystore.CAKey, previous []byte) (tlog.Checkpoint, error) {
-	pub := logKey.PublicKey()
-	v, err := tlog.NewNoteVerifier(tlog.Origin(pub), pub)
-	if err != nil {
-		return tlog.Checkpoint{}, fmt.Errorf("signer: log key: %w", err)
+// (03-12e). A note whose size cannot be read is opened under inForce, the
+// walk's own key, for OpenCheckpoint's refusal. That the log extends it is
+// the install's log walk's check.
+func openPrevious(previous []byte, inForce note.Verifier, at func(n uint64) (note.Verifier, error)) (tlog.Checkpoint, error) {
+	v := inForce
+	if claim, ok := claimedCheckpoint(previous); ok {
+		var err error
+		if v, err = at(claim.Size); err != nil {
+			return tlog.Checkpoint{}, fmt.Errorf("%w: the checkpoint in --previous covers %d entries: %w", ErrInstallPreviousInvalid, claim.Size, err)
+		}
 	}
 	cp, err := tlog.OpenCheckpoint(previous, v)
 	if err != nil {
-		return tlog.Checkpoint{}, fmt.Errorf("%w: the checkpoint in --previous does not verify with this log's key: %w", ErrInstallPreviousInvalid, err)
+		return tlog.Checkpoint{}, fmt.Errorf("%w: the checkpoint in --previous does not verify with the log key the size rule picks for its size (%s): %w",
+			ErrInstallPreviousInvalid, v.Name(), err)
 	}
 	if cp.Size == 0 {
 		return tlog.Checkpoint{}, fmt.Errorf("%w: the checkpoint in --previous covers 0 entries", ErrInstallPreviousInvalid)

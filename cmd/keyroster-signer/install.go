@@ -107,10 +107,13 @@ const maxPreviousTail = 1 << 20
 
 // readPreviousCheckpoint returns the signed checkpoint note of the
 // export-log file at path: the last non-empty line of its last 1 MiB,
-// which must be {"checkpoint":"<note>"} and nothing else (03-12e). A file
-// whose last line is longer than that, or is no checkpoint line, is
-// refused install_previous_invalid; whether the note verifies and the log
-// extends it is the install's check.
+// which must be {"checkpoint":"<note>"} and nothing else (03-12e), except
+// the seals an export across a log-key change carries (03-13b): a
+// non-empty list of strings, whose notes are not read. A file whose last
+// line is longer than that, or is no checkpoint line (null or empty seals
+// included, as audit verify reads them), is refused
+// install_previous_invalid; whether the note verifies and the log extends
+// it is the install's check.
 func readPreviousCheckpoint(path string) ([]byte, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the file
 	if err != nil {
@@ -138,12 +141,23 @@ func readPreviousCheckpoint(path string) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.DisallowUnknownFields()
 	var cp struct {
-		Checkpoint string `json:"checkpoint"`
+		Checkpoint string          `json:"checkpoint"`
+		Seals      json.RawMessage `json:"seals"`
 	}
-	if err := dec.Decode(&cp); err != nil || dec.More() || cp.Checkpoint == "" {
+	if err := dec.Decode(&cp); err != nil || dec.More() || cp.Checkpoint == "" || !sealsWellFormed(cp.Seals) {
 		return nil, fmt.Errorf("%w: the last line of %s is not the checkpoint line of an export-log file", signer.ErrInstallPreviousInvalid, path)
 	}
 	return []byte(cp.Checkpoint), nil
+}
+
+// sealsWellFormed reports whether raw, the seals of a checkpoint line, is
+// absent or a non-empty list of strings (03-13b).
+func sealsWellFormed(raw json.RawMessage) bool {
+	if raw == nil {
+		return true
+	}
+	var seals []string
+	return json.Unmarshal(raw, &seals) == nil && len(seals) != 0
 }
 
 func keyFP(key string) string {

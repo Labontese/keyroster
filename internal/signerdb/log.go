@@ -95,23 +95,58 @@ func (d *DB) ForEachLeaf(ctx context.Context, fn func(idx uint64, leaf []byte) e
 // ReadLog reads a consistent snapshot of the log in one read transaction:
 // the latest checkpoint, and every leaf below its size, in index order.
 func (d *DB) ReadLog(ctx context.Context, fn func(idx uint64, leaf []byte) error) (note []byte, size uint64, err error) {
+	note, size, _, err = d.ReadLogWithCheckpoints(ctx, fn, func() []uint64 { return nil })
+	return note, size, err
+}
+
+// ReadLogWithCheckpoints is ReadLog that also returns, for each size sizes
+// returns, the stored checkpoint of that size, nil when none is stored
+// (03-13b). sizes is called once fn has seen every leaf, and the
+// checkpoints are read in the same read transaction as the leaves and the
+// latest checkpoint, so export-log takes each seal from their snapshot.
+func (d *DB) ReadLogWithCheckpoints(ctx context.Context, fn func(idx uint64, leaf []byte) error, sizes func() []uint64) (note []byte, size uint64, at [][]byte, err error) {
 	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, 0, fmt.Errorf("signerdb: begin read: %w", err)
+		return nil, 0, nil, fmt.Errorf("signerdb: begin read: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	note, size, err = latestCheckpoint(ctx, tx)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	n, err := toInt64(size)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	if err := forEachLeaf(ctx, tx, n, fn); err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
-	return note, size, nil
+	for _, s := range sizes() {
+		cp, err := checkpointAt(ctx, tx, s)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		at = append(at, cp)
+	}
+	return note, size, at, nil
+}
+
+// checkpointAt returns the stored checkpoint of size, nil when there is
+// none.
+func checkpointAt(ctx context.Context, q queryer, size uint64) ([]byte, error) {
+	s, err := toInt64(size)
+	if err != nil {
+		return nil, err
+	}
+	var note []byte
+	err = q.QueryRowContext(ctx, `SELECT note FROM checkpoint WHERE size = ?`, s).Scan(&note)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("signerdb: read checkpoint of size %d: %w", size, err)
+	}
+	return note, nil
 }
 
 // LogSnapshot is what ReadLogWithHashes read besides the leaves, from the

@@ -10,6 +10,20 @@
 //
 //	{"checkpoint":"<signed note text>"}
 //
+// A log that changes its log key below size n (03-13b) carries on that
+// line, under "seals", one signed note per such change, in ascending size:
+// for a change whose bundle_install entry is at index i, the old key's
+// checkpoint of size i+1, the first to cover the change (its seal):
+//
+//	{"checkpoint":"<signed note text>","seals":["<signed note text>",...]}
+//
+// A change at the last entry has none: the final checkpoint, which the old
+// key signs, is its seal. A log with no change below n has no "seals" key,
+// so its export is the format before 03-13b. The checkpoint is verified
+// under the log key the size rule picks: the key of the trust bundle in
+// force after its first n-1 entries, the first bundle's key while none is
+// installed. Verify demands every seal (log_key_change_unsealed).
+//
 // "decoded" is informational: Verify does not interpret it, except for
 // the fields a restore reads from the line's text with grep to count, list
 // and replay lost installs (03-02, signer-install.md). "kind" on every
@@ -42,6 +56,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 
@@ -50,6 +65,7 @@ import (
 	"github.com/Labontese/keyroster/internal/krl"
 	"github.com/Labontese/keyroster/internal/sshsig"
 	"github.com/Labontese/keyroster/internal/tlog"
+	"github.com/Labontese/keyroster/internal/trust"
 	"github.com/Labontese/keyroster/internal/wire"
 )
 
@@ -72,28 +88,143 @@ type LogSource interface {
 	ReadLog(ctx context.Context, fn func(idx uint64, leaf []byte) error) (note []byte, size uint64, err error)
 }
 
-// Export writes src as JSONL to w and returns the number of leaves.
+// SealSource is a LogSource that also reads stored checkpoints by size
+// (03-13b), in the read transaction of the leaves and the latest
+// checkpoint: sizes is called once fn has seen every leaf, and at holds
+// the stored checkpoint of each size it returns, nil where none is stored.
+// signerdb.DB implements it; Export takes the seals from it.
+type SealSource interface {
+	LogSource
+	ReadLogWithCheckpoints(ctx context.Context, fn func(idx uint64, leaf []byte) error, sizes func() []uint64) (note []byte, size uint64, at [][]byte, err error)
+}
+
+// Export writes src as JSONL to w and returns the number of leaves. When
+// src is a SealSource, the checkpoint line carries the seal of every
+// log-key change below the final size (03-13b), and a change whose seal is
+// not stored fails the export (log_key_change_unsealed). A plain
+// LogSource's export carries no seals, which audit verify refuses for a
+// log that changes its log key below the final size.
 func Export(ctx context.Context, w io.Writer, src LogSource) (uint64, error) {
 	bw := bufio.NewWriter(w)
 	enc := json.NewEncoder(bw)
 	enc.SetEscapeHTML(false)
-	var n uint64
-	note, _, err := src.ReadLog(ctx, func(idx uint64, leaf []byte) error {
+	var (
+		n       uint64
+		changes logChanges
+		last    ExportLine
+	)
+	walk := func(idx uint64, leaf []byte) error {
 		n++
 		line, err := exportLeafLine(idx, leaf)
 		if err != nil {
 			return err
 		}
+		changes.add(idx, leaf)
 		_, err = bw.Write(append(line, '\n'))
 		return err
-	})
+	}
+	var (
+		note []byte
+		err  error
+	)
+	if ss, ok := src.(SealSource); ok {
+		var at [][]byte
+		note, _, at, err = ss.ReadLogWithCheckpoints(ctx, walk, func() []uint64 { return sealSizes(changes.below(n)) })
+		if err == nil {
+			last.Seals, err = seals(changes.below(n), at)
+		}
+	} else {
+		note, _, err = src.ReadLog(ctx, walk)
+	}
 	if err != nil {
 		return 0, err
 	}
-	if err := enc.Encode(ExportLine{Checkpoint: string(note)}); err != nil {
+	last.Checkpoint = string(note)
+	if err := enc.Encode(last); err != nil {
 		return 0, err
 	}
 	return n, bw.Flush()
+}
+
+// logChange is a bundle_install entry whose bundle names another log key
+// than the bundle_install entry before it (03-13b): its entry, its bundle
+// version and the old key, whose checkpoint of size entry+1 is its seal.
+type logChange struct {
+	entry   uint64
+	version uint64
+	old     ssh.PublicKey
+}
+
+// logChanges are the log-key changes of a log, in log order, and the log
+// key of its last bundle_install entry.
+type logChanges struct {
+	key  ssh.PublicKey
+	list []logChange
+}
+
+// add records the leaf idx when it installs a log-key change. A leaf, body
+// or bundle that does not decode changes nothing here: audit verify
+// refuses it.
+func (c *logChanges) add(idx uint64, leaf []byte) {
+	l, err := tlog.DecodeLeaf(leaf)
+	if err != nil || l.Kind != tlog.KindBundleInstall {
+		return
+	}
+	body, err := tlog.DecodeBundleInstallBody(l.Body)
+	if err != nil {
+		return
+	}
+	b, err := trust.ParseBundle(body.Bundle)
+	if err != nil {
+		return
+	}
+	key, err := trust.ParseKey(b.Log.Key)
+	if err != nil {
+		return
+	}
+	if c.key != nil && !bytes.Equal(c.key.Marshal(), key.Marshal()) {
+		c.list = append(c.list, logChange{entry: idx, version: body.BundleVersion, old: c.key})
+	}
+	c.key = key
+}
+
+// below returns the changes whose seal size is below n, in ascending
+// size: a change at the last entry is sealed by the final checkpoint.
+func (c *logChanges) below(n uint64) []logChange {
+	var out []logChange
+	for _, ch := range c.list {
+		if ch.entry+1 < n {
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+// sealSizes returns the seal size of each change.
+func sealSizes(changes []logChange) []uint64 {
+	out := make([]uint64, 0, len(changes))
+	for _, ch := range changes {
+		out = append(out, ch.entry+1)
+	}
+	return out
+}
+
+// seals returns the seals of changes, at holding the stored checkpoint of
+// each seal size; a seal not stored is log_key_change_unsealed, naming the
+// change and the size.
+func seals(changes []logChange, at [][]byte) ([]string, error) {
+	if len(at) != len(changes) {
+		return nil, fmt.Errorf("audit: the log source returned %d checkpoints for %d seals", len(at), len(changes))
+	}
+	var out []string
+	for i, ch := range changes {
+		if at[i] == nil {
+			return nil, fmt.Errorf("log_key_change_unsealed: trust bundle v%d, installed at entry %d, changes the log key from %s, but no checkpoint of size %d is stored",
+				ch.version, ch.entry, ssh.FingerprintSHA256(ch.old), ch.entry+1)
+		}
+		out = append(out, string(at[i]))
+	}
+	return out, nil
 }
 
 // exportLeafLine is the line Export writes for the leaf bytes leaf at index idx,

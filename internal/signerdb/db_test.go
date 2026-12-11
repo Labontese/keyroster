@@ -673,6 +673,63 @@ func TestReadLogWithHashesSnapshot(t *testing.T) {
 	})
 }
 
+// TestReadLogWithCheckpointsSnapshot (03-13b): ReadLogWithCheckpoints reads
+// the stored checkpoints it is asked for, once every leaf has been seen, in
+// the read transaction of the leaves and the latest checkpoint, so export-log
+// takes each seal from the same snapshot as the leaves: a leaf and
+// checkpoint committed by another connection while it reads are not seen.
+func TestReadLogWithCheckpointsSnapshot(t *testing.T) {
+	// A deadlock between the read and the append fails on the deadline,
+	// not on the test binary's timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	writer, path := openTemp(t)
+	appendOne := func(b byte) error {
+		return writer.WithTx(ctx, func(tx *sql.Tx) error {
+			if err := writer.AppendLeaf(tx, uint64(b), []byte{b, 'l'}, hash32(b)); err != nil {
+				return err
+			}
+			return writer.PutCheckpoint(tx, uint64(b)+1, []byte{'c', b + 1})
+		})
+	}
+	for i := range byte(3) {
+		if err := appendOne(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	seen, askedAfter := 0, -1
+	note, size, at, err := reader.ReadLogWithCheckpoints(ctx, func(idx uint64, _ []byte) error {
+		if idx == 0 {
+			if err := appendOne(3); err != nil {
+				return err
+			}
+		}
+		seen++
+		return nil
+	}, func() []uint64 {
+		askedAfter = seen
+		return []uint64{2, 4}
+	})
+	if err != nil || string(note) != "c\x03" || size != 3 || seen != 3 {
+		t.Fatalf("ReadLogWithCheckpoints = %q, %d after %d leaves, %v; want checkpoint 3 after 3 leaves", note, size, seen, err)
+	}
+	if askedAfter != 3 {
+		t.Fatalf("the sizes were asked for after %d leaves, want after all 3", askedAfter)
+	}
+	if len(at) != 2 || string(at[0]) != "c\x02" || at[1] != nil {
+		t.Fatalf("the checkpoints of sizes 2 and 4 = %q; want c2 and none (size 4 committed during the read)", at)
+	}
+	_, _, at, err = reader.ReadLogWithCheckpoints(ctx, func(uint64, []byte) error { return nil }, func() []uint64 { return []uint64{4} })
+	if err != nil || len(at) != 1 || string(at[0]) != "c\x04" {
+		t.Fatalf("second read: %q, %v; want the checkpoint of size 4", at, err)
+	}
+}
+
 // TestRevocationTables: a revoke request ID is recorded once (the PRIMARY
 // KEY returns ErrDuplicateRequest), revocations read back in id order,
 // and the KRL state only moves to a higher version.

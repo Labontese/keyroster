@@ -69,6 +69,8 @@ func CheckRotationBackend(name string) error {
 // log is checked (generations_not_logged included) before any key is
 // created, so only a failed final commit or a fresh key that collides can
 // leave a created key that no row records, and the error then says so.
+// Its log walk opens only the log key in force and applies the chain rule
+// and log_ends_at_seal, as every signer walk does (03-13b).
 // It changes nothing a host, a client or a trust bundle can see.
 func PrepareGeneration(ctx context.Context, db *signerdb.DB, be keystore.Backend, role keystore.Role, selectFP string,
 	clock serial.Clock) (signerdb.CAGeneration, error) {
@@ -476,7 +478,9 @@ var retireProof = []byte("keyroster-signer ca-rotate retire-key: the active key 
 // names the key and its certificate identities, with the stored socket,
 // for the operator to remove. It returns the result, and with it
 // ErrRetireIncomplete while any generation is still held. It writes no log
-// leaf and no row.
+// leaf and no row. Its log walk, before any of that, opens only the log key
+// in force and applies the chain rule and log_ends_at_seal, as every signer
+// walk does (03-13b).
 func RetireKeys(ctx context.Context, db *signerdb.DB, be keystore.Backend, role keystore.Role) (*RetireResult, error) {
 	if db == nil || be == nil {
 		return nil, errors.New("signer: RetireKeys needs a state database and a keystore backend")
