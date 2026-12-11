@@ -5,20 +5,20 @@ subsystem: trust
 tags: [log-key-rotation, chain-rule, key-rotation, signer, audit]
 status: in-progress
 requires: [03-13]
-provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize and verifierAt in the start, install, prepare and retire-key walks, openPrevious, CheckLog and LogDrain; an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting seals]
+provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals]
 affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
-  tasks: 5         # S1, S2, S4, S3 and S6a of 9
-  commits: 9       # git rev-list --count 4baf21e..HEAD on the S6a branch with this record: S1, S2, S4 and S3 as merged, the toolchain pin (#138), S6a's three commits and this record
+  tasks: 5         # S1, S2, S4, S3 and S6a of 10
+  commits: 14      # git rev-list --count 4baf21e..HEAD on the S6a branch with this record: S1, S2, S4 and S3 as merged, the toolchain pin (#138), S6a's three first commits and their record, the plan amendment, the rework's three commits and this record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
 # Phase 03 Plan 13b: the log-key rotation Summary
 
-The plan runs in nine slices, one pull request each, merged in the order S1, S2, S4, S3,
-S6a, S6b, S5, S7, S8 (see the plan; S6 was cut in two on 2026-12-11). 03-13b stays open
-until S8.
+The plan runs in ten slices, one pull request each, merged in the order S1, S2, S4, S3,
+S6a, S6h, S6b, S5, S7, S8 (see the plan; S6 was cut in three on 2026-12-11). 03-13b stays
+open until S8.
 
 ## S1: the chain rule for the ops and log entries, and the builder's log field
 
@@ -509,130 +509,164 @@ size, `Previous`'s key, the generation comparisons, the algorithm and custody, a
 
 go.mod and go.sum are unchanged; `golang.org/x/mod` was already required.
 
-## S6a: the signer reads a log across a log-key change, and export-log writes the seals
+## S6a: the signer reads a log across a log-key change, every walk reads the logged bundles as a chain, and export-log writes the seals
 
 Base: `afcb3b453ec00163ec1e2e7da33c3da90ff856ff` (origin/main, PR #139, which holds S1, S2,
-S4 and S3). Branch `p03/13b-s6a-read-rotated-log`. Commits: RED 2d099d3, GREEN b7ad34d, a
-lint fix 4413359, then this record.
+S4 and S3). Branch `p03/13b-s6a-read-rotated-log`. Commits: RED 2d099d3, GREEN b7ad34d and
+a lint fix 4413359 under the earlier text of the task; the plan amendment 9bbc29f (the owner
+decisions of 2026-12-11); the rework's RED 1e71114, GREEN a1a9307 and a test-helper fix
+2be01d8; then this record.
 
-**What changed.** Until now every signer walk verified the log's checkpoints under one key,
-the log key in force, and export-log wrote no seals. Each of them now reads a log across a
-log-key change by S3's size rule. No signer installs such a change yet (S6b), so every log
-with a change here is built by the tests.
-- **The size rule in the walk** (`logKeysBySize`, internal/signer/logstate.go). The walk
-  records, at each bundle_install entry, the log key it installs. The first bundle's key
-  applies from size 0, and a change installed at entry i from size i+2. `verifierAt` picks
-  the verifier of a checkpoint of size N by that rule. The last segment's key is the walk's
-  own verifier, the key the caller opened, so a stored checkpoint under any other key is
-  refused as before.
-- **The paths that use it.** The start (`rebuildLogFromWith`, through `rebuildLog`),
-  install's walk (`InstallBundleWithPrevious`), prepare's and retire-key's walks, `CheckLog`
-  and `LogDrain`. A started signer signs its next checkpoint with the bundle's log key (S4's
-  `loadTrust`), also when its last stored checkpoint is the old key's seal.
-- **Only opened keys vouch for an earlier segment** (`rebuildOptions.keys`). On the start,
-  install, prepare and retire-key walks, a checkpoint the rule gives to an earlier key (the
-  seal, or a `--previous` of that size) is verified under that key opened through the
-  backend in that run: the generation `keyInForce` finds for the bundle that installed it,
-  opened by `openGenerationKey`. A key that does not open is `bundle_key_unavailable`, naming
-  the key, the size and the install entry. A key known only from the logged bundle or a
-  database row is never used there. Doctor (`CheckLog`, `LogDrain`) holds no backend: with
-  `loggedKeys` it verifies an earlier segment under the logged bundle's key. `CheckLog` still
-  calls `rebuildLogFrom`, which is now that backend-less walk. The signatures
-  of `rebuildLogFrom`, `rebuildLogFromWith`, `CheckLog` and `LogDrain` are unchanged.
-- **`openPrevious`** (drain.go) reads the size the `--previous` checkpoint claims
-  (`claimedCheckpoint`, no signature checked), then verifies it under the key the rule picks
-  for that size. It now runs inside install's walk, once the logged bundles are known. Size 0
-  stays refused.
+**What changed.** Before S6a every signer walk verified the log's checkpoints under one key,
+the log key in force, read the logged trust bundles without relating them to each other, and
+export-log wrote no seals. No signer installs a log-key change yet (S6b), so every log with
+a change here is built by the tests, as S6b's install will write it: the bundle_install
+entry under the old key (the seal), then one entry under the new key (until S6h adds the
+handover kind, a filler of an existing kind).
+- **The chain rule in every walk** (`loggedInstalls.add` and `chain`,
+  internal/signer/logstate.go). The start (serve and recovery), install-bundle's, prepare's
+  and retire-key's walks and doctor's `CheckLog` and `LogDrain` reach it through
+  `rebuildLogFromWith`, doctor's `CheckTrust` through its own walk. Each bundle_install
+  entry must record its bundle's version; the first logged bundle must be version 1 with
+  the genesis prev and name log generation 1 (key, algorithm and custody of the ca_init
+  entry's log key); every later one must be version prev+1 and carry as `prev` the SHA-256
+  of the previous logged bundle's bytes. Any break is `logged_bundles_not_chained`, naming
+  the entry and what differs. A bundle naming another log key than the one before it must
+  name a log generation that a ca_init or ca_generation entry logged before it records,
+  with the bundle's algorithm and custody, above the generation in force; else
+  `log_key_not_newer`, naming the entry, both keys and both generations. The generations
+  are the walk's own, logged so far, never the stored rows. Both refusals wrap
+  `errLogMismatch`: doctor reports a log mismatch and serve does not start. The walk checks
+  no root signature (planner decision "The walk checks no root signature").
+- **The latest checkpoint is the key in force's.** Every walk refuses `log_ends_at_seal`
+  when the size rule gives the latest checkpoint to a key before the last one the logged
+  bundles name, that is when the last entry installs a log-key change
+  (`logKeysBySize.checkLatest`). The refusal opens no key and names the change's entry,
+  bundle version and old key. The latest checkpoint is then verified under the walk's own
+  key, the key in force the caller opened (doctor: `LogKeyInForce`), and no other.
+- **An earlier log key opens only for a `--previous`** (`rebuildOptions.keys`,
+  `verifierAt`, `openPrevious`). A `--previous` of any size, a seal's included, is verified
+  under the key the size rule picks for its size; an earlier key is opened through the
+  install's backend at the stored generation `keyInForce` finds for the bundle that
+  installed it (`openGenerationKey`), else `bundle_key_unavailable`, naming the key, the
+  size and the install entry. Only install-bundle sets `keys`; the start no longer defaults
+  it to its backend, prepare and retire-key are back on `newLogWriter`, and `loggedKeys`,
+  doctor's path to an earlier key, is removed. The signatures of `rebuildLogFrom`,
+  `rebuildLogFromWith`, `CheckLog` and `LogDrain` are unchanged.
+- **What holds** (`CheckTrust`'s comment): a rewritten database starts only if its latest
+  checkpoint is signed by the log key of the bundle in force, a key the backend opens; if
+  the bundle in force is genuine, the chain rule makes every logged bundle before it
+  genuine. A made-up bundle in force, chained to the genuine log before it, is the
+  documented residual that `keyroster audit verify --pin` catches (T-03-497).
 - **export-log writes the seals** (internal/audit/export.go). The checkpoint line carries
   `seals`, one per log-key change below the final size, in ascending size: the stored
   checkpoint of size i+1 for a change at entry i. A change at the last entry has none, and a
-  log with no change has no `seals` key. The changes are found from the leaves as they are
-  written. The seals are read in the same read transaction as the leaves and the final
-  checkpoint (`SealSource`, implemented by `signerdb.DB.ReadLogWithCheckpoints`). A missing
-  seal row fails the export with `log_key_change_unsealed`, naming the bundle version, the
-  install entry, the old key and the size. A plain `LogSource` exports with no seals, and
-  `LogSource` keeps its shape. The package comment documents `seals`.
+  log with no change has no `seals` key. The seals are read in the same read transaction as
+  the leaves and the final checkpoint (`SealSource`, implemented by
+  `signerdb.DB.ReadLogWithCheckpoints`). A missing seal row fails the export with
+  `log_key_change_unsealed`, naming the bundle version, the install entry, the old key and
+  the size. export-log is no walk: it exports a database resting at a seal as stored. A
+  plain `LogSource` exports with no seals and keeps its shape. The package comment
+  documents `seals`.
 - **The `--previous` reader** of install-bundle (cmd/keyroster-signer/install.go) accepts
-  `seals` on the checkpoint line without reading them. Any other extra key stays
-  `install_previous_invalid`.
+  `seals` on the checkpoint line without reading the notes, if it is a non-empty list of
+  strings. `null`, an empty list or a list of non-strings is `install_previous_invalid`:
+  the plan's format text makes an empty `seals` a malformed line, and is silent on the
+  install reader's case, so the reader refuses as audit verify does. Any other extra key
+  stays `install_previous_invalid`.
 - No non-test file deletes or rewrites checkpoint rows.
 
 **Tests.**
-- TestLogKeyRotationRead (internal/signer/logkey_test.go). Its logs are written by test
-  helpers: per change, a ca_generation entry of the next log generation and a root-signed
-  successor naming it, each checkpoint signed under the key the rule picks.
-  - `start_on_rotated_log_signs_with_bundle_key`: past the seal, with the old key gone, the
-    start opens only generation 2, appends a checkpoint under the new key alone, and its
-    export verifies with audit verify, naming the new key.
-  - `start_at_seal_opens_old_key`: the last stored checkpoint is the seal. The start opens
-    log generations 1 and 2 by generation; with the old key gone it refuses
-    `bundle_key_unavailable` naming that key and appends nothing.
-  - `previous_opened_by_size`: `--previous` before the change, at the seal and after it is
-    accepted; each of those sizes under the other key is refused.
-  - `doctor_on_rotated_log_ok`: `CheckLog` and `LogDrain` with the old key gone from the
-    backend, at the seal and after it; a seal re-signed by the new key is refused.
-  - `export_carries_seals` (two changes: both seals, in order, each the old key's),
-    `export_ending_at_change_has_no_seal_entry`, `export_missing_seal_refused`.
-  - `forged_seal_refused_at_start` (also the recovery start), `_at_install` and
-    `_at_prepare`: a database rewritten by someone without the backend's keys, where a
-    logged generation the backend does not hold signs the seal of the change to the bundle
-    in force. Each refuses `bundle_key_unavailable` and writes nothing; the twin whose
-    backend holds that key passes.
+- TestLogWalkRules (new, internal/signer/logkey_test.go). Nine logs, each refused by one
+  rule, each beside an honest twin. Every walk runs on a fresh state: start, start in the
+  recovery configuration, install-bundle (`InstallBundleWithPrevious`), prepare of the user
+  role, retire-key (the twin reaches its own `no_draining_entry`), `CheckLog`, `LogDrain`,
+  and `CheckTrust` for every row but the last. Each refused run asserts the name and that
+  nothing was written: leaf, checkpoint, bundle and generation rows, keys created and keys
+  held.
+  - `made_up_bundle_between_real_ones` (the prev rule alone), `version_not_next` (the
+    version rule alone), `real_bundle_logged_twice`, `first_logged_bundle_not_genesis` (a
+    genesis bundle naming log generation 2): `logged_bundles_not_chained`.
+  - `prepared_never_installed_key`: after the genuine change to generation 2, a prepared
+    generation 3 the backend opens, a made-up bundle naming it, and the genuine bundle in
+    force logged again last, with the latest checkpoint signed by generation 3:
+    `logged_bundles_not_chained`, met at the second copy.
+  - `return_to_earlier_log_key/2_to_1` and `/3_to_2`, and
+    `change_to_generation_logged_after_its_bundle`: `log_key_not_newer`.
+  - `log_resting_at_seal`, the old key held: `log_ends_at_seal`, and no walk opens a log
+    generation but generation 2, the one in force.
+- TestLogKeyRotationRead. Its change helper now follows each bundle_install entry with one
+  entry under the new key; a lower-level helper builds a log resting at a seal.
+  - Accepted: `start_on_rotated_log_signs_with_bundle_key` (the old key gone, only
+    generation 2 opened, the next checkpoint the new key's alone, the export verified),
+    `previous_opened_by_size` (before the change, at the seal and after it; each size under
+    the other key refused), `doctor_on_rotated_log_ok` (`CheckLog`, `LogDrain` and
+    `CheckTrust` with the old key gone), `export_carries_seals`,
+    `export_ending_at_change_has_no_seal_entry` (over a log resting at a seal).
+  - Changed: `start_at_seal_opens_old_key` is now `start_at_seal_refused`: with the old key
+    held, serve and recovery refuse `log_ends_at_seal`, open no log generation but 2 and
+    write nothing.
+  - Replaced: `forged_seal_refused_at_start`, `_at_install` and `_at_prepare`, whose
+    databases rest at the seal, by TestLogWalkRules' `log_resting_at_seal`;
+    `forged_seal_as_previous_refused` keeps the opened-key property: a forged predecessor
+    names a key the backend lacks, the log goes on past the seal it signs, and an install
+    whose `--previous` is that seal is refused `bundle_key_unavailable` with nothing
+    written; the twin whose backend holds the key installs.
+  - Refused: `export_missing_seal_refused`.
 - TestReadLogWithCheckpointsSnapshot (internal/signerdb/db_test.go): a leaf and a checkpoint
-  committed during the read are not seen, and the sizes are asked for after the leaves.
+  committed during the read are not seen, and the sizes are asked for after the leaves. It
+  now runs under a 30-second context deadline.
 - TestExportWithoutChangeUnchanged (internal/audit/export_test.go): an export with no change
-  is byte for byte the former format and asks for no checkpoint.
+  is byte for byte the former format.
 - TestInstallBundlePreviousSeals (cmd/keyroster-signer/rotate_test.go):
-  `install_previous_with_seals_read`, `install_previous_other_extra_key_refused`.
-- Every existing test is unedited; recovery_test.go is unchanged.
+  `install_previous_with_seals_read`, `install_previous_other_extra_key_refused`, and
+  `install_previous_malformed_seals_refused` (`null`, `[]`, `[1]`).
+- One merged test changed: see the deviations. recovery_test.go is unchanged.
 
-**RED** (2d099d3; `ReadLogWithCheckpoints` a stub returning no checkpoints, so the tests
-built). All ten leaves of TestLogKeyRotationRead, TestReadLogWithCheckpointsSnapshot and
-`install_previous_with_seals_read` failed, every failure an assertion. Two passed before the
-change: `install_previous_other_extra_key_refused`, which pins today's refusal, and
-TestExportWithoutChangeUnchanged, which pins today's format.
+**RED.** The first RED, 2d099d3, is described in the earlier record of this slice: every
+leaf it added failed on an assertion, with `ReadLogWithCheckpoints` a stub. The rework's RED,
+1e71114, ran on the code of 4413359:
+- Failed, each on an assertion (a walk returning nil or another refusal where a name was
+  wanted): all 71 walk leaves of TestLogWalkRules (every honest twin passed),
+  `start_at_seal_refused` and `install_previous_malformed_seals_refused`.
+- Passed before the change: `start_on_rotated_log_signs_with_bundle_key`,
+  `previous_opened_by_size`, `doctor_on_rotated_log_ok` and the three export leaves (logs
+  past the seal, which 4413359 already read); `forged_seal_as_previous_refused` (4413359
+  already opened an earlier key for a `--previous` through the backend); the two older
+  leaves of TestInstallBundlePreviousSeals; TestReadLogWithCheckpointsSnapshot (only its
+  deadline is new); and `bundle_log_key_with_no_row_refused` with its new fixture.
 
-**GREEN** (b7ad34d, no test changed). The first run of the plan's verify command on the
-staged change failed in TestStatusWriters, the package's syntactic gate, on an assignment
-through a pointer dereference in `logKeysBySize.install`. `install` now returns the slice,
-before the commit. On the committed change the plan's verify command exited 0 for both
-halves: the Go command (vet, gofmt, the two named tests, and `go test -race ./...`, 36
-packages ok) and the grep gate.
+**GREEN** (a1a9307, no test changed). TestLogKeyRotationRead, TestLogWalkRules,
+TestStartBundleKeyUnavailable and TestOnlineKeyInForce in internal/signer,
+TestInstallBundlePreviousSeals and TestInstallBundlePreviousFlag in cmd/keyroster-signer
+and TestReadLogWithCheckpointsSnapshot passed, with -race.
 
-**Mutants** (single lines on b7ad34d, never committed; each file's sha256 equal before and
-after; none survived). Each entry names the leaf or test that killed it:
-1. a change signs from size i+1, one too early: `start_at_seal_opens_old_key`,
-   `previous_opened_by_size`, `doctor_on_rotated_log_ok`, the three forged leaves.
-2. from size i+3, one too late: `start_on_rotated_log_signs_with_bundle_key`,
-   `previous_opened_by_size`, `doctor_on_rotated_log_ok`, the three forged leaves.
-3. the walks verify the seal under the logged bundle's key instead of an opened one:
-   `start_at_seal_opens_old_key` and the three forged leaves.
-4. `openPrevious` opens under the key in force whatever the size: `previous_opened_by_size`.
-5. `CheckLog` without `loggedKeys`: `doctor_on_rotated_log_ok`. Run on b7ad34d, and again
-   on 4413359 as `rebuildLogFrom` without `loggedKeys`, killed by the same leaf.
-6. `LogDrain` without `loggedKeys`: `doctor_on_rotated_log_ok`.
-7. `keyInForce` takes log generation 1, so the start opens and signs with the old key:
-   `start_on_rotated_log_signs_with_bundle_key` and six other leaves, and
-   `TestStartBundleKeyUnavailable/later_generation_unopenable_no_fallback`.
-8. the export skips the last change's seal: `export_carries_seals`,
-   `export_ending_at_change_has_no_seal_entry`, `start_on_rotated_log_signs_with_bundle_key`.
-9. the seals written in descending size: `export_carries_seals`.
-10. a seal entry for a change at the final size: `export_ending_at_change_has_no_seal_entry`.
-11. a missing seal row skipped: `export_missing_seal_refused`.
-12. the seals read outside the read transaction: TestReadLogWithCheckpointsSnapshot, by its
-    10-minute timeout, not by an assertion. The database holds one connection, so a read
-    outside the transaction waits for it.
-13. the `--previous` reader accepts unknown keys: `install_previous_other_extra_key_refused`.
-14. the `--previous` reader ignores `seals` as an unknown key: `install_previous_with_seals_read`.
+**Mutants** (the plan's ten, on a1a9307, never committed; logstate.go's sha256 equal before
+and after each; none survived; every kill is an assertion, none a timeout). Each entry names
+the leaves that killed it; "every walk" means start, start_recovery, install_bundle, prepare,
+retire_key, check_log, log_drain and, for chain rows, check_trust:
+1. the version rule dropped: `version_not_next`, every walk.
+2. the prev rule dropped: `made_up_bundle_between_real_ones`, every walk.
+3. the first-bundle rule dropped (generation 1 not compared): `first_logged_bundle_not_genesis`,
+   every walk.
+4. the generation rule dropped: `return_to_earlier_log_key/2_to_1` and `/3_to_2`, every walk.
+5. the generation compared with generation 1 instead of the one in force:
+   `return_to_earlier_log_key/3_to_2`, every walk.
+6. the generations looked up among the stored rows, read before the walk, instead of the
+   entries logged before the bundle: `change_to_generation_logged_after_its_bundle`, the seven
+   walks through `rebuildLogFromWith` (the mutant leaves CheckTrust's walk as it is).
+7. the chain rule not in CheckTrust's walk (its call of `add` replaced by recording the
+   entry): the `check_trust` leaf of all eight chain rows.
+8. `log_ends_at_seal` removed: `start_at_seal_refused` and every walk of `log_resting_at_seal`,
+   which then fail on the seal's signature instead of by name.
+9. `log_ends_at_seal` one entry late: `start_on_rotated_log_signs_with_bundle_key`,
+   `previous_opened_by_size`, `doctor_on_rotated_log_ok`, `forged_seal_as_previous_refused`
+   and the honest twins of TestLogWalkRules' rows that end one entry past a change.
+10. a `--previous` at a seal's size verified under the logged key, nothing opened:
+    `forged_seal_as_previous_refused`.
 
-**Lint.** golangci-lint v2.14.0 with the repository's configuration reported, for GOOS
-windows and darwin, `rebuildLogFrom` unused once `CheckLog` no longer called it (on linux
-test files use it). Fixed in 4413359: `rebuildLogFrom` is now doctor's backend-less walk and
-`CheckLog` calls it as before.
-
-**Checks** on 4413359, each run alone: `go build ./...`, `go vet ./...` and gofmt exited
-0; golangci-lint for GOOS linux, windows and darwin reported 0 issues; and
-`go test -race -count=1 -timeout 15m ./...` exited 0, with 36 packages ok.
+A first form of mutant 6, which read the stored rows inside the walk's read transaction,
+deadlocked on the database's one connection; it was stopped by hand and does not count.
 
 **UNVERIFIED.**
 - No signer writes a log-key change yet (S6b), so every log with a change here is built by
@@ -640,16 +674,36 @@ test files use it). Fixed in 4413359: `rebuildLogFrom` is now doctor's backend-l
   in S8.
 - A later log generation has been opened only by the in-process test backends. The swtpm,
   fake-card PIV and agent backends open generation 1 only.
-- keyroster-signer doctor's output on a rotated log is checked through `CheckLog` and
-  `LogDrain`, not through the command.
+- keyroster-signer doctor's output on a rotated log, or on a log the walk refuses, is
+  checked through `CheckLog`, `LogDrain` and `CheckTrust`, not through the command.
+- That a made-up bundle in force, chained to the genuine log, passes every signer walk
+  (T-03-497's residual) follows from the design; no test runs it.
 
 **Deviations.**
-1. Retire-key's walk also opens earlier log keys through its backend, as prepare's does
-   (both in rotate.go). UNVERIFIED: no test runs retire-key on a rotated log.
-2. doctor.go, doctor_test.go and cmd/keyroster-signer/export.go are unchanged. Doctor calls
-   `CheckLog` and `LogDrain` as before, and export-log reaches the seals through `SealSource`
-   without a changed call.
+1. `TestOnlineKeyInForce/bundle_log_key_with_no_row_refused`, merged with S4, is the one
+   existing test changed, in its fixture only. For the log role it logged, by hand, a
+   change to a log key that no logged generation records; every walk's generation rule now
+   refuses that log `log_key_not_newer`, CheckTrust's walk before its stored-trust check.
+   The log role's bundle is now stored as a trust_bundle row with no bundle_install entry,
+   so the walk has nothing to refuse and the start (`loadTrust`) and CheckTrust both still
+   reach "no stored generation", as run. The ops iteration is unchanged and runs. The plan's
+   sentence that every other existing test passes unchanged now names this leaf.
+2. Mutants 6 and 10 are not single lines: 6 changes one call and adds a helper that reads
+   the stored rows, 10 changes two lines (the open and the key it yields). Mutant 7 drops
+   CheckTrust's call of `add` for a line that only records the entry.
+3. 2be01d8 changes the test helper `rawAppend` after GREEN: it raises each leaf time to its
+   predecessor's, as `appendLocked` does. In mutant 3's run the wall clock apparently stepped back
+   between two appends, and the refused log of `return_to_earlier_log_key/3_to_2`'s prepare
+   leaf was refused as older than its predecessor instead of by the rule under test. No
+   assertion changed.
+4. doctor.go, doctor_test.go and cmd/keyroster-signer/export.go are unchanged. Doctor calls
+   `CheckLog`, `LogDrain` and `CheckTrust` as before, and export-log reaches the seals
+   through `SealSource` without a changed call.
+5. The size rule of the earlier text (an earlier key for the latest checkpoint, at start,
+   in prepare, retire-key and doctor) and its mutants are gone with the owner decisions of
+   2026-12-11; so is the earlier deviation that retire-key opened earlier log keys.
 
-Changed lines (committed, against `afcb3b4`, before this record): 11 files, 1,052
-insertions, 55 deletions; the tests account for 671 insertions. go.mod and go.sum are
-unchanged.
+Changed lines (committed, against `afcb3b4`, before this record): 15 files, 1,747 insertions,
+114 deletions; code and tests 11 files, 1,460 insertions, 63 deletions (1,387 changed lines
+at the rework's RED commit), of which the tests 962 insertions and 1 deletion. go.mod and
+go.sum are unchanged.

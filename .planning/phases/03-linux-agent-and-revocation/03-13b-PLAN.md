@@ -362,7 +362,7 @@ Elsewhere:
 - In internal/audit/export_test.go, an export of a log without a change is byte for byte the format before this slice.
 - In internal/signerdb/db_test.go, the seals come from the same snapshot as the leaves: an append committed during the read is not seen.
 
-Every other existing test of internal/signer, internal/signerdb, internal/audit and cmd/keyroster-signer passes unchanged. The chain rule refuses no log an honest signer writes; an older test it breaks has built an unchained log by hand: stop and report it.
+Every other existing test of internal/signer, internal/signerdb, internal/audit and cmd/keyroster-signer passes unchanged, except `TestOnlineKeyInForce/bundle_log_key_with_no_row_refused` (S4), whose fixture now stores the log role's bundle as a trust_bundle row with no bundle_install entry: its hand-built log changed the log key to a key no logged generation records, which every walk now refuses `log_key_not_newer`, CheckTrust's walk before the stored-trust check ("no stored generation") the leaf pins. The chain rule refuses no log an honest signer writes; an older test it breaks has built an unchained log by hand: stop and report it.
 
 Mutants (single lines on the GREEN commit, never committed; each must be killed by the named leaf, and the SUMMARY records which killed it). The former mutants 5 and 6 (`CheckLog` and `LogDrain` without `loggedKeys`) go with that option.
 1. The version rule dropped: `version_not_next`.
