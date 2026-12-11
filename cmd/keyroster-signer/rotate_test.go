@@ -1232,6 +1232,19 @@ func TestInstallBundlePreviousSeals(t *testing.T) {
 			t.Fatalf("install-bundle exited %d, want install_previous_invalid:\n%s", code, out)
 		}
 	})
+	t.Run("install_previous_malformed_seals_refused", func(t *testing.T) {
+		// seals is a non-empty list of signed notes; null, an empty list and
+		// a list of non-strings are a malformed line, as audit verify reads
+		// an empty seals.
+		for _, seals := range []string{`null`, `[]`, `[1]`} {
+			st, g, c, export := switchFlagState(t)
+			f := withLastLine(t, export, func(q string) string { return `{"checkpoint":` + q + `,"seals":` + seals + `}` })
+			code, out := installSwitch(t, st, g, c, "--previous", f)
+			if code == 0 || !strings.Contains(out, "install_previous_invalid") {
+				t.Fatalf("install-bundle with seals %s exited %d, want install_previous_invalid:\n%s", seals, code, out)
+			}
+		}
+	})
 }
 
 // softwareSwitchState is a state directory initialised by ca-init with the

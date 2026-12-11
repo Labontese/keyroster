@@ -679,7 +679,10 @@ func TestReadLogWithHashesSnapshot(t *testing.T) {
 // takes each seal from the same snapshot as the leaves: a leaf and
 // checkpoint committed by another connection while it reads are not seen.
 func TestReadLogWithCheckpointsSnapshot(t *testing.T) {
-	ctx := context.Background()
+	// A deadlock between the read and the append fails on the deadline,
+	// not on the test binary's timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	writer, path := openTemp(t)
 	appendOne := func(b byte) error {
 		return writer.WithTx(ctx, func(tx *sql.Tx) error {
