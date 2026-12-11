@@ -751,6 +751,46 @@ func TestVerifyLogKeyRotation(t *testing.T) {
 			invalid(t, r, at, fmt.Sprintf("trust bundle v%d", v), "trust bundle v2")
 		}
 	})
+	t.Run("handover_after_two_changes", func(t *testing.T) {
+		// After a second change, the handover naming the first is refused.
+		r := handoverLog(t)
+		k3 := newSigner(t, "ed25519")
+		r.add(tlog.KindCAGeneration, caGenBody(t, "log", 3, k3.PublicKey()))
+		r.change(k3, "agent")
+		at := len(r.leaves)
+		r.addHandover(2, r.keys[0].PublicKey(), r.keys[1].PublicKey())
+		invalid(t, r, at, "trust bundle v2", "trust bundle v3")
+		// Two changes in adjacent entries: the handover after the second
+		// names it and verifies; one naming the first is refused.
+		for _, second := range []bool{true, false} {
+			r := rotationLog(t, true, 0)
+			k2, k3 := newSigner(t, "ed25519"), newSigner(t, "ed25519")
+			r.add(tlog.KindCAGeneration, caGenBody(t, "log", 2, k2.PublicKey()))
+			r.add(tlog.KindCAGeneration, caGenBody(t, "log", 3, k3.PublicKey()))
+			r.change(k2, "agent")
+			r.change(k3, "agent")
+			at := len(r.leaves)
+			if !second {
+				r.addHandover(2, r.keys[0].PublicKey(), k2.PublicKey())
+				invalid(t, r, at, "trust bundle v2", "trust bundle v3")
+				continue
+			}
+			r.handover()
+			r.addIssue()
+			if rep := ok(t, r, r.exportUnder(k3, len(r.leaves)), nil); rep.Counts[tlog.KindLogKeyHandover] != 1 {
+				t.Fatalf("report %+v, want one log_key_handover", rep)
+			}
+		}
+	})
+	t.Run("handover_does_not_replace_seal", func(t *testing.T) {
+		r := handoverLog(t)
+		r.handover()
+		r.addIssue()
+		n := len(r.leaves)
+		ok(t, r, r.exportUnder(r.keys[1], n), nil)
+		refused(t, r.fixture, r.exportWith(n, r.cpUnder(r.keys[1], n)), nil,
+			"log_key_change_unsealed", "trust bundle v2", fp(r.keys[0]))
+	})
 	t.Run("handover_wrong_keys_refused", func(t *testing.T) {
 		third := newSigner(t, "ed25519")
 		for name, keys := range map[string]func(r *rotation) [2]ssh.Signer{
@@ -779,6 +819,8 @@ func TestVerifyLogKeyRotation(t *testing.T) {
 			"version": {`"handover_bundle_version":2`, `"handover_bundle_version":3`},
 			"old_key": {`"old_log_key_fingerprint":"` + fp(r.keys[0]) + `"`, `"old_log_key_fingerprint":"` + other + `"`},
 			"new_key": {`"new_log_key_fingerprint":"` + fp(r.keys[1]) + `"`, `"new_log_key_fingerprint":"` + other + `"`},
+			"added":   {`"handover_bundle_version":2,`, `"handover_bundle_version":2,"note":1,`},
+			"removed": {`"new_log_key_fingerprint":"` + fp(r.keys[1]) + `",`, ``},
 		} {
 			if strings.Count(export, edit[0]) != 1 {
 				t.Fatalf("%s: the export does not render %s once", name, edit[0])

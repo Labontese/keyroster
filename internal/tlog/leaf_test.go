@@ -3,10 +3,13 @@ package tlog
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1389,6 +1392,30 @@ func seededKey(t testing.TB, first byte) []byte {
 	return pub.Marshal()
 }
 
+// paddedRSAKey returns an RSA public key whose wire encoding writes the
+// exponent 65537 with a leading zero byte, which parses, and the parsed
+// key, whose Marshal is the canonical encoding.
+func paddedRSAKey(t testing.TB) ([]byte, ssh.PublicKey) {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := ssh.Marshal(struct {
+		Name string
+		E    []byte
+		N    *big.Int
+	}{ssh.KeyAlgoRSA, []byte{0, 1, 0, 1}, k.N})
+	pub, err := ssh.ParsePublicKey(blob)
+	if err != nil {
+		t.Fatalf("the padded RSA key does not parse: %v", err)
+	}
+	if bytes.Equal(pub.Marshal(), blob) || k.E != 65537 {
+		t.Fatal("the padded RSA key is canonical")
+	}
+	return blob, pub
+}
+
 // logKeyHandoverVector is a log_key_handover leaf (03-13b): trust bundle
 // v2 changes the log key from the Ed25519 key with seed 0x00..0x1f to the
 // one with seed 0x20..0x3f, at index 9.
@@ -1449,6 +1476,33 @@ func TestLogKeyHandoverBody(t *testing.T) {
 				t.Fatalf("%s: DecodeLogKeyHandoverBody = %v", name, err)
 			}
 		}
+	})
+	// refusedAs requires the encoder and the decoder to refuse old and next
+	// as ErrMalformedLeaf naming want.
+	refusedAs := func(t *testing.T, old, next []byte, want string) {
+		t.Helper()
+		b := LogKeyHandoverBody{BundleVersion: 2, OldKey: old, NewKey: next}
+		if _, err := b.Encode(); !errors.Is(err, ErrMalformedLeaf) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Encode = %v, want ErrMalformedLeaf naming %q", err, want)
+		}
+		if _, err := DecodeLogKeyHandoverBody(raw(2, old, next)); !errors.Is(err, ErrMalformedLeaf) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("DecodeLogKeyHandoverBody = %v, want ErrMalformedLeaf naming %q", err, want)
+		}
+	}
+	t.Run("non_canonical_key_refused", func(t *testing.T) {
+		padded, _ := paddedRSAKey(t)
+		refusedAs(t, padded, body.NewKey, "not canonically encoded")
+		refusedAs(t, body.OldKey, padded, "not canonically encoded")
+	})
+	t.Run("certificate_as_key_refused", func(t *testing.T) {
+		c := leafCert(t, certSigner(t), 1).Marshal()
+		refusedAs(t, c, body.NewKey, "certificate")
+		refusedAs(t, body.OldKey, c, "certificate")
+	})
+	t.Run("two_encodings_of_one_key_refused", func(t *testing.T) {
+		padded, pub := paddedRSAKey(t)
+		refusedAs(t, pub.Marshal(), padded, "not canonically encoded")
+		refusedAs(t, padded, pub.Marshal(), "not canonically encoded")
 	})
 	t.Run("short_or_trailing_bytes_refused", func(t *testing.T) {
 		for n := range len(leaf.Body) {
