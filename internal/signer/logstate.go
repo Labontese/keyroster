@@ -261,13 +261,48 @@ func checkDirectoryLogged(stored *signerdb.StoredDirectory, install []byte) erro
 	return nil
 }
 
+// LogKeyInForce returns the log key of the installed trust bundle, the
+// stored log generation keyInForce finds by key, algorithm and custody,
+// or generation 1 of the log role before any bundle is installed
+// (03-13b). It never reads the ca_keys rows, and it only reads db.
+// keyroster-signer doctor checks the log with it.
+func LogKeyInForce(ctx context.Context, db *signerdb.DB) (ssh.PublicKey, error) {
+	gens, err := db.CAGenerations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var g signerdb.CAGeneration
+	stored, err := db.LatestBundle(ctx)
+	switch {
+	case errors.Is(err, signerdb.ErrNoBundle):
+		if g, err = generationOne(gens, "log"); err != nil {
+			return nil, err
+		}
+	case err != nil:
+		return nil, err
+	default:
+		b, err := trust.ParseBundle(stored.Bundle)
+		if err != nil {
+			return nil, fmt.Errorf("signer: installed bundle: %w", err)
+		}
+		if g, err = keyInForce(b, gens, "log"); err != nil {
+			return nil, err
+		}
+	}
+	pub, err := ssh.ParsePublicKey(g.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: stored log generation %d: %w", ErrBundleKeys, g.Generation, err)
+	}
+	return pub, nil
+}
+
 // CheckLog runs the start-up log check of serve without starting a signer:
 // the stored leaves must decode, match their stored hashes and reproduce the
-// latest checkpoint, which must verify with logKey (the recorded log key),
-// and agree with the tables that commit with them (checkLogCovers, and the
-// revocation rows with the revoke leaves: loggedRevocations.check). It only
-// reads db. keyroster-signer doctor uses it; an error wraps the
-// reason.
+// latest checkpoint, which must verify with logKey (the log key in force:
+// LogKeyInForce), and agree with the tables that commit with them
+// (checkLogCovers, and the revocation rows with the revoke leaves:
+// loggedRevocations.check). It only reads db. keyroster-signer doctor uses
+// it; an error wraps the reason.
 func CheckLog(ctx context.Context, db *signerdb.DB, logKey ssh.PublicKey) error {
 	v, err := tlog.NewNoteVerifier(tlog.Origin(logKey), logKey)
 	if err != nil {
@@ -297,12 +332,14 @@ func LogDrain(ctx context.Context, db *signerdb.DB, logKey ssh.PublicKey) (*krl.
 // CheckTrust runs the start-up trust checks of serve that need no
 // keystore backend, on one snapshot of db (it only reads): the installed
 // trust bundle record must be consistent (version, policy hash), list
-// exactly the recorded ca-init keys with no root among them (so the bundle's
-// log key is the recorded one), name no online key or root as a policy
-// admin, nor a root of any trust bundle the log records, carry a usable
-// profile for every CA role and the recorded log key's origin, and be
+// only stored generations with no root among them (its ops and log keys
+// found by key, algorithm and custody, keyInForce, 03-13b), with the
+// ca_keys rows equal to generation 1, name no online key or root as a
+// policy admin, nor a root of any trust bundle the log records, carry a
+// usable profile for every CA role and its log key's origin, and be
 // byte-identical to the body of the last bundle_install entry of the log.
-// With no bundle installed, the log must record none. The latest stored
+// With no bundle installed, the log must record none and the ca_keys rows
+// must still equal generation 1. The latest stored
 // directory must likewise be the one the last directory_install entry
 // records (checkDirectoryLogged), and the published KRL state the one the
 // last krl_publish entry records (checkKRLLogged), as serve requires at
@@ -356,6 +393,11 @@ func CheckTrust(ctx context.Context, db *signerdb.DB) error {
 		if err := installs.checkAdmins(ts.policy); err != nil {
 			return err
 		}
+	} else if err := checkCAKeysGeneration1(snap.CAKeys, snap.CAGenerations); err != nil {
+		// Before the genesis install doctor checks the log under
+		// generation 1 (LogKeyInForce), so an edited ca_keys row is
+		// refused here (03-13b).
+		return err
 	}
 	if err := checkBundleLogged(snap.Bundle, installs.last); err != nil {
 		return err

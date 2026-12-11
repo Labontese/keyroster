@@ -88,13 +88,26 @@ func PrepareGeneration(ctx context.Context, db *signerdb.DB, be keystore.Backend
 	if err != nil {
 		return signerdb.CAGeneration{}, err
 	}
-	if _, err := db.LatestBundle(ctx); errors.Is(err, signerdb.ErrNoBundle) {
+	stored, err := db.LatestBundle(ctx)
+	if errors.Is(err, signerdb.ErrNoBundle) {
 		return signerdb.CAGeneration{}, ErrNoTrustBundle
 	} else if err != nil {
 		return signerdb.CAGeneration{}, err
 	}
-	// The log key is still generation 1 (03-13b rotates it).
-	logKey, err := openRoleKey(be, caKeys, "log")
+	gens, err := db.CAGenerations(ctx)
+	if err != nil {
+		return signerdb.CAGeneration{}, err
+	}
+	// An edited ca_keys row is refused here as at start (03-12, 03-13b).
+	if err := checkCAKeysGeneration1(caKeys, gens); err != nil {
+		return signerdb.CAGeneration{}, err
+	}
+	b, err := trust.ParseBundle(stored.Bundle)
+	if err != nil {
+		return signerdb.CAGeneration{}, fmt.Errorf("signer: installed bundle: %w", err)
+	}
+	// The ca_generation entry is signed by the log key in force (03-13b).
+	logKey, _, err := openKeyInForce(be, b, gens, "log")
 	if err != nil {
 		return signerdb.CAGeneration{}, err
 	}
@@ -493,7 +506,7 @@ func RetireKeys(ctx context.Context, db *signerdb.DB, be keystore.Backend, role 
 	if err != nil {
 		return nil, err
 	}
-	logKey, err := openRoleKey(be, caKeys, "log")
+	logKey, _, err := openKeyInForce(be, ts.bundle, gens, "log")
 	if err != nil {
 		return nil, err
 	}

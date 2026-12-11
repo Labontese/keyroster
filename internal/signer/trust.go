@@ -39,6 +39,14 @@ var (
 	ErrBundleKeys = errors.New("signer: bundle keys do not match the CA keys")
 	// ErrBundleInstall means a bundle cannot be installed on this state.
 	ErrBundleInstall = errors.New("signer: bundle refused")
+	// ErrBundleKeyUnavailable refuses a start (serve, recover-revocations)
+	// whose ops or log key of the bundle in force does not open in the
+	// backend, and an install-bundle, ca-rotate prepare or retire-key whose
+	// log key in force does not open (03-13b). It names the role, the
+	// generation and the fingerprint and wraps the backend's error, so a
+	// refused credential keeps its exit status; no other generation is
+	// tried.
+	ErrBundleKeyUnavailable = errors.New("bundle_key_unavailable")
 )
 
 // initRoles is the fixed role order of ca-init, ca-pubkeys.json and the
@@ -196,8 +204,10 @@ func newLogWriterWith(ctx context.Context, db *signerdb.DB, logKey keystore.CAKe
 // (trust.VerifySuccessor); pins and threshold must then be empty, and the
 // installed record must be the one the log's last bundle_install entry
 // records (none for a genesis install). In both
-// cases the bundle's CA, ops and log keys, algorithms and custody must
-// equal the keys ca-init chose, none of them may be a root key, no policy
+// cases the bundle's CA keys, algorithms and custody must be stored
+// generations (checkBundleKeys), its ops and log keys must be the
+// generations in force, generation 1 for a genesis install (03-13b),
+// none of them may be a root key, no policy
 // admin may be a root of this or of any bundle the log records, and the
 // log origin must be the log key's. The bundle, the policy and their
 // signatures are stored with a bundle_install log entry carrying all four
@@ -236,27 +246,13 @@ func checkIssuedNotAhead(b *trust.Bundle, now time.Time) error {
 // generation's number, and accepts beside it a next, retired or draining
 // entry only when it equals a stored generation of its role in generation
 // number, key, algorithm and custody (03-12b, 03-12e), whatever the
-// backend holds. Then the ops and log keys of ca_keys with the same key,
-// algorithm and custody, and no root key equal to any stored key or
+// backend holds. Then an ops and a log key that are each a stored
+// generation of the role with the same key, algorithm and custody
+// (keyInForce, 03-13b), and no root key equal to any stored key or
 // generation of any role (03-12). Which stored generation is active is
 // the chain rule's (trust.checkSuccessorChain): only the switch makes a
 // later generation active (03-12e).
 func checkBundleKeys(b *trust.Bundle, caKeys []signerdb.CAKey, gens []signerdb.CAGeneration) error {
-	want := map[string]signerdb.CAKey{}
-	for _, k := range caKeys {
-		want[k.Role] = k
-	}
-	same := func(where, key, alg, custody string, k signerdb.CAKey) error {
-		pub, err := ssh.ParsePublicKey(k.PublicKey)
-		if err != nil {
-			return fmt.Errorf("%w: stored %s key: %w", ErrBundleKeys, k.Role, err)
-		}
-		if key != trust.FormatKey(pub) || alg != k.Alg || custody != k.Custody {
-			return fmt.Errorf("%w: %s is %s (%s, %s), ca-init chose %s (%s, %s)", ErrBundleKeys, where,
-				fingerprintOf(key), alg, custody, ssh.FingerprintSHA256(pub), k.Alg, k.Custody)
-		}
-		return nil
-	}
 	// stored reports whether ca equals a stored generation of its role in
 	// generation number, key, algorithm and custody.
 	stored := func(ca trust.CAEntry) bool {
@@ -322,11 +318,10 @@ func checkBundleKeys(b *trust.Bundle, caKeys []signerdb.CAKey, gens []signerdb.C
 			return fmt.Errorf("%w: the bundle lists %d active CA %s entries, want one", ErrBundleKeys, active, role)
 		}
 	}
-	if err := same("the ops key", b.OpsKey.Key, b.OpsKey.Alg, b.OpsKey.Custody, want["ops"]); err != nil {
-		return err
-	}
-	if err := same("the log key", b.Log.Key, b.Log.Alg, b.Log.Custody, want["log"]); err != nil {
-		return err
+	for _, role := range onlineRoles {
+		if _, err := keyInForce(b, gens, role); err != nil {
+			return err
+		}
 	}
 	for _, rk := range b.Root.Keys {
 		root, err := trust.ParseKey(rk.Key)
@@ -402,7 +397,9 @@ func checkCAKeysGeneration1(caKeys []signerdb.CAKey, gens []signerdb.CAGeneratio
 
 // openRoleKey opens the ca-init key for role in the backend and requires
 // the custody the backend reports to be the recorded one, so a changed
-// backend option cannot present the same key under another custody.
+// backend option cannot present the same key under another custody. No
+// signer path opens a key through it since 03-13b (every path opens by
+// generation); tests use it to open the ca-init log key.
 func openRoleKey(be keystore.Backend, caKeys []signerdb.CAKey, role string) (keystore.CAKey, error) {
 	for _, k := range caKeys {
 		if k.Role != role {
@@ -452,6 +449,110 @@ func activeGeneration(b *trust.Bundle, gens []signerdb.CAGeneration, role string
 	return signerdb.CAGeneration{}, fmt.Errorf("%w: the bundle has no active CA %s entry", ErrBundleKeys, role)
 }
 
+// onlineRoles are the two keys a bundle names once each, outside its CA
+// entries: the ops key (KRL authority) and the log key.
+var onlineRoles = []string{"ops", "log"}
+
+// keyInForce returns the stored generation row of role (ops or log) whose
+// key is b's ops or log key, and requires its algorithm and custody to be
+// the bundle's: the analogue of activeGeneration for the two keys a bundle
+// names without a generation number (03-13b). It never reads the ca_keys
+// rows; checkCAKeysGeneration1 ties them to generation 1, so an edited
+// row is refused there and cannot steer this choice.
+func keyInForce(b *trust.Bundle, gens []signerdb.CAGeneration, role string) (signerdb.CAGeneration, error) {
+	var key, alg, custody string
+	switch role {
+	case "ops":
+		key, alg, custody = b.OpsKey.Key, b.OpsKey.Alg, b.OpsKey.Custody
+	case "log":
+		key, alg, custody = b.Log.Key, b.Log.Alg, b.Log.Custody
+	default:
+		return signerdb.CAGeneration{}, fmt.Errorf("%w: role %q is not the ops or the log key", ErrBundleKeys, role)
+	}
+	pub, err := trust.ParseKey(key)
+	if err != nil {
+		return signerdb.CAGeneration{}, fmt.Errorf("%w: the bundle's %s key: %w", ErrBundleKeys, role, err)
+	}
+	for _, g := range gens {
+		if g.Role != role || !bytes.Equal(g.PublicKey, pub.Marshal()) {
+			continue
+		}
+		if g.Alg != alg || g.Custody != custody {
+			return signerdb.CAGeneration{}, fmt.Errorf("%w: the bundle's %s key is %s (%s, %s); stored generation %d of that key is (%s, %s)",
+				ErrBundleKeys, role, ssh.FingerprintSHA256(pub), alg, custody, g.Generation, g.Alg, g.Custody)
+		}
+		return g, nil
+	}
+	return signerdb.CAGeneration{}, fmt.Errorf("%w: the bundle's %s key %s is no stored generation of the role", ErrBundleKeys, role, ssh.FingerprintSHA256(pub))
+}
+
+// openKeyInForce opens the ops or log key of b, the stored generation
+// keyInForce returns (openOnlineKey), and returns the key and the row
+// (03-13b).
+func openKeyInForce(be keystore.Backend, b *trust.Bundle, gens []signerdb.CAGeneration, role string) (keystore.CAKey, signerdb.CAGeneration, error) {
+	g, err := keyInForce(b, gens, role)
+	if err != nil {
+		return nil, signerdb.CAGeneration{}, err
+	}
+	key, err := openOnlineKey(be, g)
+	return key, g, err
+}
+
+// generationOne returns the stored generation-1 row of role: the ops or
+// log key in force before the genesis install (03-13b).
+func generationOne(gens []signerdb.CAGeneration, role string) (signerdb.CAGeneration, error) {
+	i := slices.IndexFunc(gens, func(g signerdb.CAGeneration) bool { return g.Role == role && g.Generation == 1 })
+	if i < 0 {
+		return signerdb.CAGeneration{}, fmt.Errorf("%w: no generation 1 of the %s key is stored", ErrBundleKeys, role)
+	}
+	return gens[i], nil
+}
+
+// openOnlineKey opens g, the ops or log key in force, through
+// keystore.KeyFor with the row's generation and location
+// (openGenerationKey). A key that does not open is bundle_key_unavailable,
+// naming the role, the generation and the fingerprint and wrapping the
+// backend's error; no other generation is tried. A row that does not parse,
+// or a key that opens with another custody than its row, is the
+// ErrBundleKeys mismatch openGenerationKey returns (03-13b).
+func openOnlineKey(be keystore.Backend, g signerdb.CAGeneration) (keystore.CAKey, error) {
+	key, err := openGenerationKey(be, g)
+	if errors.Is(err, ErrBundleKeys) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: the %s key in force, generation %d (%s), does not open: %w",
+			ErrBundleKeyUnavailable, g.Role, g.Generation, fingerprintOfWire(g.PublicKey), err)
+	}
+	return key, nil
+}
+
+// checkOnlineKeysUnchanged refuses a bundle b whose ops or log key is not
+// the generation in force: the installed bundle's (keyInForce), or
+// generation 1 before the genesis install (installed nil). This signer
+// installs no change of either key (03-13b).
+func checkOnlineKeysUnchanged(b, installed *trust.Bundle, gens []signerdb.CAGeneration) error {
+	for _, role := range onlineRoles {
+		next, err := keyInForce(b, gens, role)
+		if err != nil {
+			return err
+		}
+		current := uint32(1)
+		if installed != nil {
+			g, err := keyInForce(installed, gens, role)
+			if err != nil {
+				return err
+			}
+			current = g.Generation
+		}
+		if next.Generation != current {
+			return fmt.Errorf("%w: the bundle changes the %s key from generation %d to generation %d (%s); this signer installs no %s key change",
+				ErrBundleKeys, role, current, next.Generation, fingerprintOfWire(next.PublicKey), role)
+		}
+	}
+	return nil
+}
+
 // openGenerationKey opens the key of generation row g through
 // keystore.KeyFor, with the row's location, and requires the fingerprint,
 // the custody the backend reports and the key type to be the recorded
@@ -497,8 +598,10 @@ func keyFingerprint(caKeys []signerdb.CAKey, role string) string {
 
 // trustState is what the signer takes from the installed bundle.
 type trustState struct {
-	// caKeys are the ca-init keys, each opened in the backend with its
-	// recorded custody (openRoleKey) by loadTrust; Status reports them.
+	// caKeys are the keys in force, one per role in the fixed role order:
+	// each CA role's active generation and the ops and log generations
+	// the bundle names (03-13b), each opened in the backend with its
+	// recorded custody by loadTrust; Status reports them.
 	caKeys   []signerdb.CAKey
 	stored   *signerdb.StoredBundle
 	bundle   *trust.Bundle
@@ -509,18 +612,19 @@ type trustState struct {
 	opsKey   keystore.CAKey
 }
 
-// loadTrust reads the ca-init keys and the latest installed bundle,
-// checks them (checkStoredTrust) and opens every bundle key in the
-// backend. It refuses when ca-init or install-bundle has not run, when the
-// stored bundle no longer matches the stored keys or its policy, when
-// any bundle key (CA, ops or log) is missing from the backend (KEY-01),
-// and, before it opens any key, when the backend still holds, or cannot
-// say whether it holds, the key of a draining CA entry of the bundle
-// (draining_key_still_usable, 03-12e). In the recovery configuration
-// (recovery true, 03-12e) it keeps every check that needs no CA key, opens
-// only the ops and log keys, leaves the CA key map empty, so every
-// issuance path refuses ca_not_configured, and skips the draining-key
-// refusal.
+// loadTrust reads the ca_keys rows, the stored generations and the latest
+// installed bundle, checks them (checkStoredTrust) and opens every key of
+// the bundle in force in the backend, by generation. It refuses when
+// ca-init or install-bundle has not run, when the stored bundle no longer
+// matches the stored keys or its policy, when any bundle key (CA, ops or
+// log) is missing from the backend (KEY-01; bundle_key_unavailable for the
+// ops and log keys, 03-13b), and, before it opens any key, when the
+// backend still holds, or cannot say whether it holds, the key of a
+// draining CA entry of the bundle (draining_key_still_usable, 03-12e). In
+// the recovery configuration (recovery true, 03-12e) it keeps every check
+// that needs no CA key, opens only the ops and log keys, leaves the CA key
+// map empty, so every issuance path refuses ca_not_configured, and skips
+// the draining-key refusal.
 func loadTrust(ctx context.Context, db *signerdb.DB, be keystore.Backend, recovery bool) (*trustState, error) {
 	caKeys, err := db.CAKeys(ctx)
 	if errors.Is(err, signerdb.ErrNotInitialised) {
@@ -550,34 +654,34 @@ func loadTrust(ctx context.Context, db *signerdb.DB, be keystore.Backend, recove
 		}
 	}
 	// Each CA role's signing key is the generation the bundle names as
-	// active, opened by generation through keystore.KeyFor with the
-	// location its row records (03-12); ops and log are still the ca-init
-	// keys. The rows the signer reports keep the fixed role order.
+	// active (03-12), and the ops and log keys are the generations the
+	// bundle names by key (openKeyInForce, 03-13b), each opened by
+	// generation through keystore.KeyFor with the location its row
+	// records. The rows the signer reports are those generations, in the
+	// fixed role order of caKeys.
 	keys := map[string]keystore.CAKey{}
 	rows := make([]signerdb.CAKey, 0, len(caKeys))
 	for _, k := range caKeys {
 		var (
 			key keystore.CAKey
-			row = k
+			g   signerdb.CAGeneration
 		)
 		if isCARole(k.Role) {
-			g, err := activeGeneration(ts.bundle, gens, k.Role)
-			if err != nil {
+			if g, err = activeGeneration(ts.bundle, gens, k.Role); err != nil {
 				return nil, err
 			}
-			row = signerdb.CAKey{Role: g.Role, PublicKey: g.PublicKey, Alg: g.Alg, Custody: g.Custody}
-			if recovery {
-				rows = append(rows, row)
-				continue
+			if !recovery {
+				if key, err = openGenerationKey(be, g); err != nil {
+					return nil, err
+				}
 			}
-			if key, err = openGenerationKey(be, g); err != nil {
-				return nil, err
-			}
-		} else if key, err = openRoleKey(be, caKeys, k.Role); err != nil {
+		} else if key, g, err = openKeyInForce(be, ts.bundle, gens, k.Role); err != nil {
 			return nil, err
 		}
-		keys[k.Role] = key
-		rows = append(rows, row)
+		if key != nil {
+			keys[k.Role] = key
+		}
+		rows = append(rows, signerdb.CAKey{Role: g.Role, PublicKey: g.PublicKey, Alg: g.Alg, Custody: g.Custody})
 	}
 	for role, kr := range caRoles {
 		if key, ok := keys[string(kr)]; ok {
@@ -633,9 +737,9 @@ func checkDrainingNotHeld(be keystore.Backend, b *trust.Bundle, gens []signerdb.
 // (version, policy hash), list only stored generations (checkBundleKeys),
 // name no stored generation nor a root as a policy
 // admin (checkPolicyAdmins), carry a profile for every CA role, and name
-// the recorded log key's origin, and the ca_keys rows must equal the
-// generation-1 rows (checkCAKeysGeneration1, 03-12). It returns the trust
-// state without keys.
+// the origin of its log key in force (keyInForce, 03-13b), and the ca_keys
+// rows must equal the generation-1 rows (checkCAKeysGeneration1, 03-12).
+// It returns the trust state without keys.
 func checkStoredTrust(caKeys []signerdb.CAKey, gens []signerdb.CAGeneration, stored *signerdb.StoredBundle) (*trustState, error) {
 	b, err := trust.ParseBundle(stored.Bundle)
 	if err != nil {
@@ -665,17 +769,16 @@ func checkStoredTrust(caKeys []signerdb.CAKey, gens []signerdb.CAGeneration, sto
 		}
 		ts.profiles[role] = prof
 	}
-	for _, k := range caKeys {
-		if k.Role != "log" {
-			continue
-		}
-		pub, err := ssh.ParsePublicKey(k.PublicKey)
-		if err != nil {
-			return nil, fmt.Errorf("%w: stored log key: %w", ErrBundleKeys, err)
-		}
-		if b.Log.Origin != tlog.Origin(pub) {
-			return nil, fmt.Errorf("%w: log origin %q is not the log key's", ErrBundleKeys, b.Log.Origin)
-		}
+	logGen, err := keyInForce(b, gens, "log")
+	if err != nil {
+		return nil, err
+	}
+	pub, err := ssh.ParsePublicKey(logGen.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: stored log generation %d: %w", ErrBundleKeys, logGen.Generation, err)
+	}
+	if b.Log.Origin != tlog.Origin(pub) {
+		return nil, fmt.Errorf("%w: log origin %q is not the log key's", ErrBundleKeys, b.Log.Origin)
 	}
 	return ts, nil
 }
