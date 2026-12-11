@@ -375,6 +375,17 @@ func decodeLeaf(data []byte) map[string]any {
 			return map[string]any{"error": err.Error()}
 		}
 		decodeCAGeneration(m, b)
+	case tlog.KindLogKeyHandover:
+		b, err := tlog.DecodeLogKeyHandoverBody(l.Body)
+		if err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		// No "bundle_version" key: Verify binds that name to bundle_install
+		// lines (checkGrepFields). Verify requires the whole line to be the
+		// one Export writes, so these fields are bound (checkForgetFields).
+		m["handover_bundle_version"] = b.BundleVersion
+		m["old_log_key_fingerprint"] = fingerprint(b.OldKey)
+		m["new_log_key_fingerprint"] = fingerprint(b.NewKey)
 	case tlog.KindRevoke:
 		b, err := tlog.DecodeRevokeBody(l.Body)
 		if err != nil {
