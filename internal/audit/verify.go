@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/mod/sumdb/note"
 
 	"github.com/Labontese/keyroster/internal/cert"
 	"github.com/Labontese/keyroster/internal/certprofile"
@@ -170,7 +171,10 @@ type anchor struct {
 	policy    *trust.Policy
 	policyDoc []byte // the policy's bytes, which a successor's policy chains to
 	logKey    ssh.PublicKey
-	activeCA  map[string]ssh.PublicKey // role -> active CA key
+	// logGen is the generation of logKey: 1 for the first bundle's log key,
+	// then the logged generation each change installs (03-13b).
+	logGen   uint32
+	activeCA map[string]ssh.PublicKey // role -> active CA key
 	// anchorVersion is the version of the first accepted bundle whose root
 	// set and threshold equal the pins (0: none yet); lastMismatch is why
 	// the last accepted bundle did not match them.
@@ -232,6 +236,50 @@ func (r *generationRegistry) addInit(body *tlog.CAInitBody) {
 		r.initRoles[k.Role] = true
 	}
 	r.initSeen = true
+}
+
+// addFirstLogKey counts pub, the first bundle's log key, as generation 1 of
+// log among the logged keys, unless the log already records it, as a
+// ca_init entry does (03-13b). So no ca_generation entry may name it
+// again, in a log with or without a ca_init entry, and no later change can
+// return to it as a newer generation. It is not added to byRole, which
+// keeps what the ca_init and ca_generation entries record.
+func (r *generationRegistry) addFirstLogKey(pub ssh.PublicKey) {
+	r.init()
+	if _, seen := r.keys[string(pub.Marshal())]; !seen {
+		r.keys[string(pub.Marshal())] = "generation 1 of log"
+	}
+}
+
+// logChange returns the generation of pub, the log key trust bundle b names
+// in place of old, the log key in force at generation inForce (03-13b): pub
+// must be a generation of role log that the log records, with b's
+// algorithm and custody, above inForce. Every refusal is
+// log_key_not_newer, the name the signer's install gives the same rule.
+// Through Verify the algorithm is equal whenever the key is, since
+// Validate binds b's log algorithm, and addGeneration a ca_generation's,
+// to the key's type; only a registry built by hand reaches that refusal.
+func (r *generationRegistry) logChange(b *trust.Bundle, pub, old ssh.PublicKey, inForce uint32) (uint32, error) {
+	change := fmt.Sprintf("trust bundle v%d changes the log key from %s (generation %d in force) to %s",
+		b.Version, ssh.FingerprintSHA256(old), inForce, ssh.FingerprintSHA256(pub))
+	for _, g := range r.byRole["log"] {
+		if !bytes.Equal(g.PublicKey, pub.Marshal()) {
+			continue
+		}
+		switch {
+		case g.Alg != b.Log.Alg || g.Custody != b.Log.Custody:
+			return 0, fmt.Errorf("log_key_not_newer: %s, named with algorithm %s and custody %s, but generation %d of log records algorithm %s and custody %s",
+				change, b.Log.Alg, b.Log.Custody, g.Generation, g.Alg, g.Custody)
+		case g.Generation <= inForce:
+			return 0, fmt.Errorf("log_key_not_newer: %s, generation %d of log, which is not above the generation in force", change, g.Generation)
+		}
+		return g.Generation, nil
+	}
+	also := ""
+	if label, ok := r.keys[string(pub.Marshal())]; ok {
+		also = "; it is " + label
+	}
+	return 0, fmt.Errorf("log_key_not_newer: %s, which no ca_generation entry of role log records%s", change, also)
 }
 
 // addGeneration checks a ca_generation entry against the trust state a in
@@ -333,16 +381,20 @@ func (r *generationRegistry) checkLoggedGenerations(b *trust.Bundle) error {
 // signed by its own root threshold; every later one must be a valid
 // successor of the bundle in force (TUF rule), with its policy chained to
 // the policy in force, and its policy must name no root of any earlier
-// bundle as an admin. In Phase 1 every bundle must name the same log key.
-// The first accepted bundle whose root set and threshold are exactly opts'
-// pins becomes the anchor (trust.MatchPins); Verify fails at the end of the
-// log if there is none. It is installAt with the leaf time 0 (03-12e): the
-// smallest leaf time, under which both checks that read it are at their
-// strictest, so a caller that has no leaf time can never pass a bundle
-// those checks would refuse at its real one: every bundle with a CA entry
-// that is not active, a switch included, issued after 1970-01-01T00:05:00Z
-// is refused issued_at_after_install_leaf. A leaf time of 2^64 - 1 would
-// pass every issued_at and must never stand in for an unknown one.
+// bundle as an admin. The first bundle's log key is generation 1 of log; a
+// bundle that names another log key than the bundle in force must name a
+// logged generation of role log above the one in force (03-13b,
+// logChange). The first accepted bundle whose root set and threshold are
+// exactly opts' pins becomes the anchor (trust.MatchPins); Verify fails at
+// the end of the log if there is none. It is installAt with the leaf time
+// 0 (03-12e): the smallest leaf time, under which both checks that read it
+// are at their strictest, so a caller that has no leaf time can never pass
+// a bundle those checks would refuse at its real one: every bundle with a
+// CA entry that is not active, a switch included, issued after
+// 1970-01-01T00:05:00Z is refused issued_at_after_install_leaf. A leaf
+// time of 2^64 - 1 would pass every issued_at and must never stand in for
+// an unknown one. The size rule's log keys are Verify's, which knows each
+// entry's index.
 func (a *anchor) install(body *tlog.BundleInstallBody, opts Options) error {
 	return a.installAt(body, opts, 0)
 }
@@ -396,9 +448,16 @@ func (a *anchor) installAt(body *tlog.BundleInstallBody, opts Options, leafMicro
 	if err != nil {
 		return fmt.Errorf("bundle_install: log key: %w", err)
 	}
-	if a.logKey != nil && !bytes.Equal(a.logKey.Marshal(), logKey.Marshal()) {
-		return fmt.Errorf("log key change unsupported: trust bundle v%d names log key %s, earlier bundles %s",
-			b.Version, ssh.FingerprintSHA256(logKey), ssh.FingerprintSHA256(a.logKey))
+	// The log key's generation (03-13b): 1 for the first bundle's, and a
+	// change only to a newer logged generation of role log.
+	logGen := a.logGen
+	switch {
+	case a.logKey == nil:
+		logGen = 1
+	case !bytes.Equal(a.logKey.Marshal(), logKey.Marshal()):
+		if logGen, err = a.gens.logChange(b, logKey, a.logKey, a.logGen); err != nil {
+			return err
+		}
 	}
 	active := map[string]ssh.PublicKey{}
 	for _, ca := range b.CAs {
@@ -411,7 +470,10 @@ func (a *anchor) installAt(body *tlog.BundleInstallBody, opts Options, leafMicro
 		}
 		active[ca.Role] = pub
 	}
-	a.bundle, a.canonical, a.policy, a.policyDoc, a.logKey, a.activeCA = b, body.Bundle, p, body.Policy, logKey, active
+	if a.logKey == nil {
+		a.gens.addFirstLogKey(logKey)
+	}
+	a.bundle, a.canonical, a.policy, a.policyDoc, a.logKey, a.logGen, a.activeCA = b, body.Bundle, p, body.Policy, logKey, logGen, active
 	if a.roots == nil {
 		a.roots = trust.RootKeySet{}
 	}
@@ -1019,6 +1081,85 @@ func certTypeName(t uint32) string {
 	}
 }
 
+// logKeysBySize is the size rule (03-13b): a checkpoint of size N is
+// verified under the log key of the trust bundle in force after the first
+// N-1 leaves, and under the first bundle's key while none is installed.
+// Each element is a log key and the smallest size it signs. A change whose
+// bundle_install entry is at index i signs from size i+2, so the
+// checkpoint of size i+1, the first to cover the change, is the old key's:
+// the old key seals the history it signed, and every later checkpoint is
+// the new key's.
+type logKeysBySize []logKeyFrom
+
+// logKeyFrom is a log key and the smallest checkpoint size it signs.
+type logKeyFrom struct {
+	size uint64
+	key  ssh.PublicKey
+}
+
+// install records key, the log key of the bundle in force after the
+// bundle_install entry at index.
+func (s *logKeysBySize) install(index uint64, key ssh.PublicKey) {
+	switch n := len(*s); {
+	case n == 0:
+		*s = append(*s, logKeyFrom{0, key})
+	case !bytes.Equal((*s)[n-1].key.Marshal(), key.Marshal()):
+		*s = append(*s, logKeyFrom{index + 2, key})
+	}
+}
+
+// at returns the log key the size rule picks for a checkpoint of size n.
+func (s logKeysBySize) at(n uint64) ssh.PublicKey {
+	key := s[0].key
+	for _, k := range s[1:] {
+		if k.size <= n {
+			key = k.key
+		}
+	}
+	return key
+}
+
+// open verifies the signed checkpoint msg under the log key the size rule
+// picks for the size msg claims, read from its text before any signature
+// is checked. A note whose text cannot be read opens under no key, so it
+// is opened under the last key only for OpenCheckpoint's refusal.
+func (s logKeysBySize) open(msg []byte) (tlog.Checkpoint, error) {
+	key := s[len(s)-1].key
+	size, claimed := claimedSize(msg)
+	if claimed {
+		key = s.at(size)
+	}
+	v, err := tlog.NewNoteVerifier(tlog.Origin(key), key)
+	if err != nil {
+		return tlog.Checkpoint{}, fmt.Errorf("log key %s: %w", ssh.FingerprintSHA256(key), err)
+	}
+	cp, err := tlog.OpenCheckpoint(msg, v)
+	if err != nil && claimed {
+		return tlog.Checkpoint{}, fmt.Errorf("its size %d picks the log key %s under the size rule: %w", size, ssh.FingerprintSHA256(key), err)
+	}
+	return cp, err
+}
+
+// claimedSize reads the size a checkpoint note claims, without checking
+// any signature: note.Open with no verifier returns a well-formed note
+// inside its UnverifiedNoteError, and its text is parsed as
+// OpenCheckpoint parses it.
+func claimedSize(msg []byte) (uint64, bool) {
+	if len(msg) > tlog.MaxCheckpoint {
+		return 0, false
+	}
+	_, err := note.Open(msg, note.VerifierList())
+	var unverified *note.UnverifiedNoteError
+	if !errors.As(err, &unverified) {
+		return 0, false
+	}
+	cp, err := tlog.ParseCheckpointText(unverified.Note.Text)
+	if err != nil {
+		return 0, false
+	}
+	return cp.Size, true
+}
+
 // Verify checks an export read from r. Its only trust anchors are the
 // pinned root fingerprints in opts; it trusts nothing in the export but
 // the leaf bytes and the checkpoint, and only after checking them:
@@ -1050,8 +1191,13 @@ func certTypeName(t uint32) string {
 //     the bundle in force and whose policy is either unchanged or the next
 //     policy version chained to the one in force (trust.VerifySuccessor);
 //     no policy names a root of that bundle or of any earlier one as an
-//     admin; each records its bundle's version, and all of them name the
-//     same log key (Phase 1)
+//     admin; each records its bundle's version. The first bundle's log key
+//     is generation 1 of log, and a bundle that names another log key than
+//     the bundle in force names a generation of role log that a
+//     ca_generation entry recorded, with the bundle's algorithm and
+//     custody, above the generation in force (03-13b); the first bundle's
+//     log key counts as a logged key, so no ca_generation entry names it
+//     again, with or without a ca_init entry
 //   - the anchor: some bundle in the log has exactly the pinned root set at
 //     exactly opts.Threshold (trust.MatchPins), and the first such bundle
 //     is reported as Report.AnchorVersion. The pinned roots' signatures
@@ -1105,9 +1251,14 @@ func certTypeName(t uint32) string {
 //     leaf's time after a clock step back
 //   - the RFC 6962 root recomputed from the leaf bytes alone equals the
 //     root of the checkpoint, the checkpoint covers exactly n entries, and
-//     it is signed by the log key of the root-signed bundle
-//   - with opts.Previous, the log neither shrank nor rewrote the entries
-//     that checkpoint covered
+//     it is signed by the log key the size rule picks (03-13b): the key of
+//     the root-signed bundle in force after the first n-1 entries, so an
+//     export that ends at a change's install entry is the old key's (the
+//     seal) and every longer one the new key's. Report.LogKey is the log
+//     key of the bundle in force at the end in either case
+//   - with opts.Previous, that checkpoint is signed by the log key the size
+//     rule picks for its own size, and the log neither shrank nor rewrote
+//     the entries it covered
 //   - with opts.Now, no entry is dated more than krl.PruneMargin (300 s)
 //     after the verifier's clock (03-14c, F10): leaf times never go back,
 //     so the last entry is checked, and the refusal wraps ErrEntryAhead.
@@ -1148,6 +1299,7 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 	tree := tlog.NewLog()
 	var (
 		trustState = anchor{drain: krl.NewDrainMax()}
+		logKeys    logKeysBySize // the size rule's log keys (03-13b)
 		dirState   directoryInForce
 		hashes     [][]byte
 		checkpoint []byte
@@ -1232,6 +1384,7 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 			if err := trustState.installAt(body, opts, leaf.TimeMicros); err != nil {
 				return nil, fmt.Errorf("audit: entry %d: %w", want, err)
 			}
+			logKeys.install(want, trustState.logKey)
 			// The policy in force may have changed: re-check the directory
 			// in force under it, once, for every later login_issue entry.
 			dirState.recheck(trustState.bundle, trustState.policy)
@@ -1500,11 +1653,9 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 		return nil, fmt.Errorf("audit: bundle_install is not anchored in the pinned roots: no trust bundle in the log has exactly the pinned root set at threshold %d (%w)",
 			opts.Threshold, trustState.lastMismatch)
 	}
-	verifier, err := tlog.NewNoteVerifier(tlog.Origin(trustState.logKey), trustState.logKey)
-	if err != nil {
-		return nil, fmt.Errorf("audit: log key: %w", err)
-	}
-	cp, err := tlog.OpenCheckpoint(checkpoint, verifier)
+	// The checkpoint and Previous are each opened under the log key the
+	// size rule picks for the size they claim (03-13b).
+	cp, err := logKeys.open(checkpoint)
 	if err != nil {
 		return nil, fmt.Errorf("audit: checkpoint: %w", err)
 	}
@@ -1519,7 +1670,7 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 		return nil, errors.New("audit: root mismatch: the entries do not reproduce the signed checkpoint")
 	}
 	if opts.Previous != nil {
-		prev, err := tlog.OpenCheckpoint(opts.Previous, verifier)
+		prev, err := logKeys.open(opts.Previous)
 		if err != nil {
 			return nil, fmt.Errorf("audit: previous checkpoint: %w", err)
 		}
