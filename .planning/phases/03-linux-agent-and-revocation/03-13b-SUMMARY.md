@@ -10,7 +10,7 @@ affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
   tasks: 4         # S1, S2, S4 and S3 of 8
-  commits: 7       # git rev-list --count 4baf21e..HEAD on the S3 branch with this record: S1, S2 and S4 as merged, the toolchain pin (#138), S3's two commits and this record
+  commits: 8       # git rev-list --count 4baf21e..HEAD on the S3 branch with this record: S1, S2 and S4 as merged, the toolchain pin (#138), S3's two commits, this record and its correction
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -332,7 +332,8 @@ are unchanged.
 
 Base: `0fb4145050131f7165b3367cc61e86d8c72610e4` (origin/main, PR #137, which holds S1, S2
 and S4, and the go1.27.5 toolchain pin of PR #138). Branch `p03/13b-s3-audit-verify`.
-Commits: RED 68c6110, GREEN f31f715, then this record.
+Commits: RED 68c6110, GREEN f31f715, then this record and a correction of it and of one
+comment.
 
 **What changed** (internal/audit/verify.go). Until now audit verify refused any bundle that
 named another log key ("log key change unsupported") and opened every checkpoint with one
@@ -446,7 +447,8 @@ before and after each; none survived; the leaf named first of those that failed)
    against a re-logged key (see above).
 2. The plan's `change_alg_or_custody_differs_refused` reaches the algorithm only through a
    hand-built registry, as above.
-3. The equal-generation case needs a ca_init entry whose log key differs from the genesis
-   bundle's, which no signer writes. It is the only log in which `<=` and `<` differ.
+3. An equal generation needs a ca_init entry whose log key differs from the genesis
+   bundle's, logged before the genesis install or after it, which no signer writes. Only
+   such a log tells `<=` from `<`; the test uses the shape logged before.
 
 go.mod and go.sum are unchanged; `golang.org/x/mod` was already required.

@@ -255,7 +255,8 @@ func (r *generationRegistry) addFirstLogKey(pub ssh.PublicKey) {
 // in place of old, the log key in force at generation inForce (03-13b): pub
 // must be a generation of role log that the log records, with b's
 // algorithm and custody, above inForce. Every refusal is
-// log_key_not_newer, the name the signer's install gives the same rule.
+// log_key_not_newer, the name the signer's install gives the same rule
+// once it accepts a log-key change (03-13b S6).
 // Through Verify the algorithm is equal whenever the key is, since
 // Validate binds b's log algorithm, and addGeneration a ca_generation's,
 // to the key's type; only a registry built by hand reaches that refusal.
