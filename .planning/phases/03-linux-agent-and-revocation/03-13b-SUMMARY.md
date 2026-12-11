@@ -527,23 +527,31 @@ handover kind, a filler of an existing kind).
   internal/signer/logstate.go). The start (serve and recovery), install-bundle's, prepare's
   and retire-key's walks and doctor's `CheckLog` and `LogDrain` reach it through
   `rebuildLogFromWith`, doctor's `CheckTrust` through its own walk. Each bundle_install
-  entry must record its bundle's version; the first logged bundle must be version 1 with
-  the genesis prev and name log generation 1 (key, algorithm and custody of the ca_init
-  entry's log key); every later one must be version prev+1 and carry as `prev` the SHA-256
-  of the previous logged bundle's bytes. Any break is `logged_bundles_not_chained`, naming
-  the entry and what differs. A bundle naming another log key than the one before it must
-  name a log generation that a ca_init or ca_generation entry logged before it records,
-  with the bundle's algorithm and custody, above the generation in force; else
-  `log_key_not_newer`, naming the entry, both keys and both generations. The generations
-  are the walk's own, logged so far, never the stored rows. Both refusals wrap
+  entry must record its bundle's version (UNVERIFIED: no test logs an entry whose version
+  differs from its bundle's; `version_not_next` changes both together); the first logged
+  bundle must be version 1 with the genesis prev (UNVERIFIED: no test logs a first bundle
+  of another version or prev; `first_logged_bundle_not_genesis` changes only its log key)
+  and name log generation 1 (key, algorithm and custody of the ca_init entry's log key; the
+  key is tested, the algorithm and custody UNVERIFIED); every later one must be version
+  prev+1 and carry as `prev` the SHA-256 of the previous logged bundle's bytes. Any break is
+  `logged_bundles_not_chained`, naming the entry and what differs. A bundle naming another
+  log key than the one before it must name a log generation that a ca_init or ca_generation
+  entry logged before it records, with the bundle's algorithm and custody (UNVERIFIED: no
+  test logs a change whose algorithm or custody differs from the logged generation's),
+  above the generation in force; else `log_key_not_newer`, naming the entry, both keys and
+  the generation in force, and the new key's logged generation when one records it. The
+  generations are the walk's own, logged so far, never the stored rows. Both refusals wrap
   `errLogMismatch`: doctor reports a log mismatch and serve does not start. The walk checks
   no root signature (planner decision "The walk checks no root signature").
 - **The latest checkpoint is the key in force's.** Every walk refuses `log_ends_at_seal`
   when the size rule gives the latest checkpoint to a key before the last one the logged
   bundles name, that is when the last entry installs a log-key change
   (`logKeysBySize.checkLatest`). The refusal opens no key and names the change's entry,
-  bundle version and old key. The latest checkpoint is then verified under the walk's own
-  key, the key in force the caller opened (doctor: `LogKeyInForce`), and no other.
+  bundle version and old key. UNVERIFIED: install-bundle with a `--previous` on a log
+  resting at a seal; that the refusal comes before the `--previous` is opened holds by
+  reading the code only (the walks tested here pass no `--previous`). The latest checkpoint
+  is then verified under the walk's own key, the key in force the caller opened (doctor:
+  `LogKeyInForce`), and no other.
 - **An earlier log key opens only for a `--previous`** (`rebuildOptions.keys`,
   `verifierAt`, `openPrevious`). A `--previous` of any size, a seal's included, is verified
   under the key the size rule picks for its size; an earlier key is opened through the
@@ -678,6 +686,12 @@ deadlocked on the database's one connection; it was stopped by hand and does not
   checked through `CheckLog`, `LogDrain` and `CheckTrust`, not through the command.
 - That a made-up bundle in force, chained to the genuine log, passes every signer walk
   (T-03-497's residual) follows from the design; no test runs it.
+- Four branches of the chain rule and the seal refusal that no test row and no mutant
+  exercises: an entry whose bundle version differs from its bundle's; a first logged bundle
+  that is not version 1 or lacks the genesis prev; an algorithm or custody that differs
+  from the logged generation's, on the first bundle and on a log-key change; and
+  install-bundle with a `--previous` on a log resting at a seal, where the seal refusal
+  before the `--previous` is opened holds by reading only.
 
 **Deviations.**
 1. `TestOnlineKeyInForce/bundle_log_key_with_no_row_refused`, merged with S4, is the one
