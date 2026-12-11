@@ -111,7 +111,8 @@ func PrepareGeneration(ctx context.Context, db *signerdb.DB, be keystore.Backend
 	if err != nil {
 		return signerdb.CAGeneration{}, err
 	}
-	lw, err := newLogWriter(ctx, db, logKey, clock)
+	// Its log walk opens an earlier log key it needs through be (03-13b).
+	lw, err := newLogWriterWith(ctx, db, logKey, clock, rebuildOptions{keys: be})
 	if err != nil {
 		return signerdb.CAGeneration{}, err
 	}
@@ -510,7 +511,7 @@ func RetireKeys(ctx context.Context, db *signerdb.DB, be keystore.Backend, role 
 	if err != nil {
 		return nil, err
 	}
-	lw, err := newLogWriter(ctx, db, logKey, time.Now)
+	lw, err := newLogWriterWith(ctx, db, logKey, time.Now, rebuildOptions{keys: be})
 	if err != nil {
 		return nil, err
 	}

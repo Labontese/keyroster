@@ -178,15 +178,19 @@ func isInitRole(r keystore.Role) bool {
 }
 
 // newLogWriter returns a Signer that only appends to the audit log of db
-// with logKey, for ca-init and ca-rotate prepare; it rebuilds and checks
-// the stored log first. It asks for no drain scan (03-12e).
+// with logKey, for ca-init; it rebuilds and checks the stored log first.
+// It asks for no drain scan (03-12e) and has no backend, so a log whose
+// latest checkpoint the size rule gives to an earlier log key is refused
+// bundle_key_unavailable (03-13b).
 func newLogWriter(ctx context.Context, db *signerdb.DB, logKey keystore.CAKey, clock serial.Clock) (*Signer, error) {
 	return newLogWriterWith(ctx, db, logKey, clock, rebuildOptions{})
 }
 
 // newLogWriterWith is newLogWriter whose log walk takes opts (03-12e):
 // InstallBundleWithPrevious alone asks for the drain scan and the check of
-// a previous checkpoint.
+// a previous checkpoint; install-bundle, ca-rotate prepare and retire-key
+// pass their backend as opts.keys, through which the walk opens an earlier
+// log key the size rule picks (03-13b).
 func newLogWriterWith(ctx context.Context, db *signerdb.DB, logKey keystore.CAKey, clock serial.Clock, opts rebuildOptions) (*Signer, error) {
 	s := &Signer{db: db, logKey: logKey, clock: clock, log: slog.New(slog.DiscardHandler)}
 	s.rebuildOpts = opts

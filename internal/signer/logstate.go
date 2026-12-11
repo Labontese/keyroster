@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/mod/sumdb/note"
 
+	"github.com/Labontese/keyroster/internal/keystore"
 	"github.com/Labontese/keyroster/internal/krl"
 	"github.com/Labontese/keyroster/internal/signerdb"
 	"github.com/Labontese/keyroster/internal/tlog"
@@ -116,16 +117,137 @@ func (s *Signer) loadLog(ctx context.Context) error {
 // key and to match the recomputed size and root. It also returns what the
 // bundle_install leaves record.
 func (s *Signer) rebuildLog(ctx context.Context) (*tlog.Log, uint64, loggedInstalls, error) {
-	return rebuildLogFromWith(ctx, s.db, s.cpVerifier, s.rebuildOpts)
+	opts := s.rebuildOpts
+	if opts.keys == nil {
+		// A started signer opens an earlier log key through the backend it
+		// was started with (03-13b).
+		opts.keys = s.backend
+	}
+	return rebuildLogFromWith(ctx, s.db, s.cpVerifier, opts)
 }
 
 // rebuildOptions are what a log walk does beside the rebuild (03-12e).
 // With drain, it feeds every certificate the leaves record into a drain
-// accumulator (loggedInstalls.drain); with previous, a checkpoint that the
-// caller verified with the log key, it requires the log to extend it.
+// accumulator (loggedInstalls.drain); with previous, the checkpoint note
+// of an export-log file kept off the box, it opens it under the size rule
+// (openPrevious, 03-13b) and requires the log to extend it.
+//
+// A checkpoint the size rule gives to a log key before the walk's own (the
+// old key's seal of a change, or a previous taken before one) is verified
+// under that key opened through keys by its stored generation (03-13b):
+// every checkpoint a walk accepts before the signer serves or appends is
+// verified under a key the backend opened in that run, never under a key
+// known only from a logged bundle or a database row. A walk without keys
+// refuses such a checkpoint bundle_key_unavailable. Only loggedKeys, set by
+// the read-only checks of doctor (CheckLog, LogDrain), which hold no
+// backend, verifies it under the key the logged bundle names.
 type rebuildOptions struct {
-	drain    bool
-	previous *tlog.Checkpoint
+	drain      bool
+	previous   []byte
+	keys       keystore.Backend
+	loggedKeys bool
+}
+
+// logKeysBySize is the size rule over the bundle_install entries of a log
+// (03-13b): a checkpoint of size N is verified under the log key of the
+// trust bundle in force after the first N-1 entries, and under the first
+// bundle's key (generation 1, the ca-init key) while none is installed.
+// Each element is a log key, the smallest checkpoint size it signs, and
+// the first logged bundle naming it with its entry. A change installed at
+// entry i signs from size i+2: the checkpoint of size i+1, the first to
+// cover the change, is the old key's seal. audit verify applies the same
+// rule.
+type logKeysBySize []logKeyFrom
+
+type logKeyFrom struct {
+	size   uint64
+	key    ssh.PublicKey
+	bundle *trust.Bundle
+	entry  uint64
+}
+
+// install returns s with b, the bundle the bundle_install entry idx
+// installs, recorded.
+func (s logKeysBySize) install(idx uint64, b *trust.Bundle) (logKeysBySize, error) {
+	key, err := trust.ParseKey(b.Log.Key)
+	if err != nil {
+		return s, fmt.Errorf("%w: leaf %d: the logged trust bundle's log key: %w", errLogMismatch, idx, err)
+	}
+	switch n := len(s); {
+	case n == 0:
+		s = append(s, logKeyFrom{size: 0, key: key, bundle: b, entry: idx})
+	case !bytes.Equal(s[n-1].key.Marshal(), key.Marshal()):
+		s = append(s, logKeyFrom{size: idx + 2, key: key, bundle: b, entry: idx})
+	}
+	return s, nil
+}
+
+// at returns the index of the key the size rule picks for a checkpoint of
+// size n, -1 for a log with no bundle_install entry.
+func (s logKeysBySize) at(n uint64) int {
+	j := len(s) - 1
+	for j > 0 && s[j].size > n {
+		j--
+	}
+	return j
+}
+
+// verifierAt returns the verifier of a checkpoint of size n under the size
+// rule (03-13b). v, the walk's own verifier (the log key the caller
+// opened), stands for the last key the logged bundles name, and for every
+// size while none is logged; a size the rule gives to an earlier key is
+// verified as rebuildOptions says. The stored generation of that key is
+// found in gens by the bundle that installed it (keyInForce).
+func (o rebuildOptions) verifierAt(keys logKeysBySize, gens []signerdb.CAGeneration, v note.Verifier, n uint64) (note.Verifier, error) {
+	j := keys.at(n)
+	if j == len(keys)-1 {
+		return v, nil
+	}
+	k := keys[j]
+	pub := k.key
+	if !o.loggedKeys {
+		key, err := o.openLogKey(k, gens)
+		if err != nil {
+			return nil, fmt.Errorf("%w: the log key %s, which the size rule picks for the checkpoint of size %d (installed at entry %d), does not open: %w",
+				ErrBundleKeyUnavailable, ssh.FingerprintSHA256(k.key), n, k.entry, err)
+		}
+		pub = key.PublicKey()
+	}
+	pv, err := tlog.NewNoteVerifier(tlog.Origin(pub), pub)
+	if err != nil {
+		return nil, fmt.Errorf("signer: log key: %w", err)
+	}
+	return pv, nil
+}
+
+// openLogKey opens k's key through o.keys at its stored generation, the
+// one keyInForce finds for the bundle that installed it, by
+// openGenerationKey (fingerprint, custody and key type pinned).
+func (o rebuildOptions) openLogKey(k logKeyFrom, gens []signerdb.CAGeneration) (keystore.CAKey, error) {
+	if o.keys == nil {
+		return nil, errors.New("no keystore backend to open it with")
+	}
+	g, err := keyInForce(k.bundle, gens, "log")
+	if err != nil {
+		return nil, err
+	}
+	return openGenerationKey(o.keys, g)
+}
+
+// claimedCheckpoint reads the checkpoint a note claims, without checking
+// any signature (03-13b): note.Open with no verifier returns a well-formed
+// note inside its UnverifiedNoteError.
+func claimedCheckpoint(msg []byte) (tlog.Checkpoint, bool) {
+	if len(msg) > tlog.MaxCheckpoint {
+		return tlog.Checkpoint{}, false
+	}
+	_, err := note.Open(msg, note.VerifierList())
+	var unverified *note.UnverifiedNoteError
+	if !errors.As(err, &unverified) {
+		return tlog.Checkpoint{}, false
+	}
+	cp, err := tlog.ParseCheckpointText(unverified.Note.Text)
+	return cp, err == nil
 }
 
 // loggedInstalls is what the install leaves of a log record: the body of
@@ -163,6 +285,8 @@ type loggedInstalls struct {
 	// rebuildOptions.drain fills it; nil otherwise, which the install
 	// binding refuses (drain_scan_missing).
 	drain *krl.DrainMax
+	// logKeys is the size rule over the logged bundles (03-13b).
+	logKeys logKeysBySize
 }
 
 // add records the bundle_install leaf idx with body.
@@ -177,7 +301,8 @@ func (li *loggedInstalls) add(idx uint64, body []byte) error {
 	}
 	li.last = body
 	li.roots = append(li.roots, bundle.Root.Keys)
-	return nil
+	li.logKeys, err = li.logKeys.install(idx, bundle)
+	return err
 }
 
 // addDirectory records the directory_install leaf idx with body.
@@ -299,7 +424,9 @@ func LogKeyInForce(ctx context.Context, db *signerdb.DB) (ssh.PublicKey, error) 
 // CheckLog runs the start-up log check of serve without starting a signer:
 // the stored leaves must decode, match their stored hashes and reproduce the
 // latest checkpoint, which must verify with logKey (the log key in force:
-// LogKeyInForce), and agree with the tables that commit with them
+// LogKeyInForce), or, under the size rule, with the key the logged bundle
+// names when it is the seal of a change in its last entry (03-13b: doctor
+// holds no backend), and agree with the tables that commit with them
 // (checkLogCovers, and the revocation rows with the revoke leaves:
 // loggedRevocations.check). It only reads db. keyroster-signer doctor uses
 // it; an error wraps the reason.
@@ -308,7 +435,7 @@ func CheckLog(ctx context.Context, db *signerdb.DB, logKey ssh.PublicKey) error 
 	if err != nil {
 		return fmt.Errorf("signer: log key: %w", err)
 	}
-	_, _, _, err = rebuildLogFrom(ctx, db, v)
+	_, _, _, err = rebuildLogFromWith(ctx, db, v, rebuildOptions{loggedKeys: true})
 	return err
 }
 
@@ -322,7 +449,7 @@ func LogDrain(ctx context.Context, db *signerdb.DB, logKey ssh.PublicKey) (*krl.
 	if err != nil {
 		return nil, fmt.Errorf("signer: log key: %w", err)
 	}
-	_, _, installs, err := rebuildLogFromWith(ctx, db, v, rebuildOptions{drain: true})
+	_, _, installs, err := rebuildLogFromWith(ctx, db, v, rebuildOptions{drain: true, loggedKeys: true})
 	if err != nil {
 		return nil, err
 	}
@@ -424,7 +551,10 @@ func rebuildLogFrom(ctx context.Context, db *signerdb.DB, v note.Verifier) (*tlo
 // records into installs.drain (drainFeed), so a leaf the rebuild refuses
 // for its own reasons keeps that refusal. With opts.previous it refuses
 // install_previous_not_extended when the checkpoint covers more entries
-// than the log.
+// than the log. The latest checkpoint and opts.previous are each verified
+// under the log key the size rule picks for their size (verifierAt,
+// 03-13b): v's key, unless the size falls before the last log-key change
+// the logged bundles record.
 func rebuildLogFromWith(ctx context.Context, db *signerdb.DB, v note.Verifier, opts rebuildOptions) (*tlog.Log, uint64, loggedInstalls, error) {
 	var (
 		last     uint64
@@ -605,7 +735,7 @@ func rebuildLogFromWith(ctx context.Context, db *signerdb.DB, v note.Verifier, o
 		if err := revoked.check(snap.Revocations); err != nil {
 			return nil, 0, loggedInstalls{}, err
 		}
-		if err := checkPreviousExtended(opts.previous, hashes); err != nil {
+		if err := opts.checkPrevious(installs.logKeys, snap.CAGenerations, v, hashes); err != nil {
 			return nil, 0, loggedInstalls{}, err
 		}
 		installs.revoked = revoked
@@ -615,7 +745,11 @@ func rebuildLogFromWith(ctx context.Context, db *signerdb.DB, v note.Verifier, o
 	if err != nil {
 		return nil, 0, loggedInstalls{}, fmt.Errorf("%w: %w", errLogMismatch, err)
 	}
-	cp, err := tlog.OpenCheckpoint(snap.Checkpoint, v)
+	cv, err := opts.verifierAt(installs.logKeys, snap.CAGenerations, v, tree.Size())
+	if err != nil {
+		return nil, 0, loggedInstalls{}, err
+	}
+	cp, err := tlog.OpenCheckpoint(snap.Checkpoint, cv)
 	if err != nil {
 		return nil, 0, loggedInstalls{}, fmt.Errorf("%w: latest checkpoint: %w", errLogMismatch, err)
 	}
@@ -628,11 +762,25 @@ func rebuildLogFromWith(ctx context.Context, db *signerdb.DB, v note.Verifier, o
 	if err := revoked.check(snap.Revocations); err != nil {
 		return nil, 0, loggedInstalls{}, err
 	}
-	if err := checkPreviousExtended(opts.previous, hashes); err != nil {
+	if err := opts.checkPrevious(installs.logKeys, snap.CAGenerations, v, hashes); err != nil {
 		return nil, 0, loggedInstalls{}, err
 	}
 	installs.revoked = revoked
 	return tree, last, installs, nil
+}
+
+// checkPrevious opens opts.previous, when there is one, under the size
+// rule (openPrevious) and requires the log whose leaf hashes are hashes to
+// extend it (checkPreviousExtended).
+func (o rebuildOptions) checkPrevious(keys logKeysBySize, gens []signerdb.CAGeneration, v note.Verifier, hashes [][]byte) error {
+	if o.previous == nil {
+		return nil
+	}
+	cp, err := openPrevious(o.previous, v, func(n uint64) (note.Verifier, error) { return o.verifierAt(keys, gens, v, n) })
+	if err != nil {
+		return err
+	}
+	return checkPreviousExtended(&cp, hashes)
 }
 
 // checkPreviousExtended refuses install_previous_not_extended unless the
