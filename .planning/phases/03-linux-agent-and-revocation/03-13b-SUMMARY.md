@@ -2,15 +2,15 @@
 phase: 03-linux-agent-and-revocation
 plan: 13b
 subsystem: trust
-tags: [log-key-rotation, chain-rule, key-rotation, signer]
+tags: [log-key-rotation, chain-rule, key-rotation, signer, audit]
 status: in-progress
 requires: [03-13]
-provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce)]
+provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; generationRegistry.logChange, the generation rule)]
 affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
-  tasks: 3         # S1, S2 and S4 of 8
-  commits: 8       # git rev-list --count 4baf21e..HEAD on the S4 branch with this record: S1 and S2 as merged, S4's five commits and this record
+  tasks: 4         # S1, S2, S4 and S3 of 8
+  commits: 7       # git rev-list --count 4baf21e..HEAD on the S3 branch with this record: S1, S2 and S4 as merged, the toolchain pin (#138), S3's two commits and this record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -327,3 +327,126 @@ change.
 Changed lines (committed, against `1d0294d`, before this record): 9 files, 1,102
 insertions, 130 deletions; the new test file accounts for 721 insertions. go.mod and go.sum
 are unchanged.
+
+## S3: audit verify across log-key changes
+
+Base: `0fb4145050131f7165b3367cc61e86d8c72610e4` (origin/main, PR #137, which holds S1, S2
+and S4, and the go1.27.5 toolchain pin of PR #138). Branch `p03/13b-s3-audit-verify`.
+Commits: RED 68c6110, GREEN f31f715, then this record.
+
+**What changed** (internal/audit/verify.go). Until now audit verify refused any bundle that
+named another log key ("log key change unsupported") and opened every checkpoint with one
+key. It now follows a change made through a root-signed successor.
+- **The size rule** (`logKeysBySize`). Verify records, at each bundle_install entry, the log
+  key in force after it. A change whose install entry is at index i signs from size i+2.
+  A checkpoint of size N is opened under the key of the bundle in force after its first N-1
+  entries, and under the first bundle's key before any change. So the checkpoint of size
+  i+1, the first to cover the change, is the old key's (the seal), and every later one is
+  the new key's.
+  - The size is read from the checkpoint's own text before any signature is checked:
+    `note.Open` with no verifier hands back the unverified note, and its text is parsed as
+    `OpenCheckpoint` parses it. The checkpoint is then verified under the key that size
+    picks.
+  - The final checkpoint and `Previous` follow the same rule.
+  - A refusal names the size and the key the rule picked. `OpenCheckpoint`'s message names
+    the key's origin.
+- **The generation rule** (`generationRegistry.logChange`, called from `installAt`). The
+  anchor now tracks `logGen`, the generation of the log key in force: 1 for the first
+  bundle's key. A bundle that names another log key must name a generation of role log that
+  a ca_generation entry recorded, with the bundle's algorithm and custody, above `logGen`.
+  `logGen` then becomes that generation. Each refusal is `log_key_not_newer`, the name the
+  signer's install gives the same rule in S6, and names the bundle version, both keys and
+  the generations. This replaces "log key change unsupported".
+- **No way back without ca_init** (`addFirstLogKey`). The first bundle's log key counts as
+  generation 1 of log among the logged keys, unless the log already records it, as a
+  ca_init entry does. Without this, a log with no ca_init entry could change K1 to K2, log
+  K1 again as generation 3 of log (`addGeneration` knew K1 only as the key of the bundle
+  in force, which by then was K2), and change back to it as a newer generation. The key is
+  not added to `byRole`, so existing ca_init handling is unchanged.
+- Every logged entry is checked across the change as before, certificates of both
+  segments included. `Report.LogKey` stays the end bundle's key, so an export that ends at
+  the seal reports the new key although the old one signed it. Single-key logs verify as
+  before. The doc comments of `Verify` and `install` describe both rules.
+
+**Tests** (internal/audit/logkey_test.go, new). A fixture `rotationLog` builds a log with a
+ca_init entry or without, an issuance, then per change a ca_generation entry of the next log
+generation, the successor naming it, and another issuance. Its helpers export any prefix
+under any key, and `keyForSize` states the size rule independently of the code.
+TestVerifyLogKeyRotation:
+- accepted:
+  - `change_verifies_final_under_new_key` (report: the new key, bundle v2, both issuances);
+  - `export_right_after_install_verifies_under_old_key` (`Report.LogKey` is the new key);
+  - `previous_before_change_verifies` (sizes 1, i and the seal i+1, under the old key);
+  - `previous_after_change_verifies`;
+  - `two_changes_three_segments_verify`: every prefix and every `Previous` size, under the
+    key `keyForSize` picks;
+  - `change_without_ca_init_to_logged_generation_ok`.
+- refused, each beside a twin under the right key that verifies:
+  - `final_under_old_key_after_seal_refused` (every size from i+2);
+  - `final_under_new_key_before_change_refused` (sizes i and i+1);
+  - `previous_under_wrong_key_refused`: across two changes, every size under every key but
+    the one the rule picks;
+  - `change_to_unlogged_key_refused`: a fresh key, and a generation of the user role;
+  - `change_to_earlier_generation_refused`: generation 3 then 2. Also an equal generation:
+    the ca_init entry records another log key as generation 1 than the genesis bundle names,
+    and a change to it is no newer;
+  - `change_back_to_generation_1_refused`: with and without ca_init, the change back, and a
+    ca_generation entry naming the first key again;
+  - `change_alg_or_custody_differs_refused`: custody tpm against a generation logged with
+    custody agent. No log reaches the algorithm case: `Validate` binds a bundle's log
+    algorithm, and `addGeneration` a ca_generation's, to the key's type. That case
+    therefore calls the rule through `install` with a generation recorded by hand under
+    another algorithm, and also accepts the same generation recorded with the key's own.
+- TestVerifyAnchoring's `log_key_change` case now expects the generation refusal; it stays a
+  refusal. No other existing test is edited.
+
+**RED** (68c6110): `go vet` was clean, and the run of TestVerifyLogKeyRotation and
+TestVerifyAnchoring exited 1. All 13 leaves of TestVerifyLogKeyRotation and
+`TestVerifyAnchoring/log_key_change` failed, every failure an assertion. Before the change
+the refused leaves failed too: their right-key twins were refused "log key change
+unsupported", or the refusal did not name `log_key_not_newer`.
+
+**GREEN** (f31f715, no test changed): the same run exited 0. The plan's verify command
+exited 0: vet, gofmt, the named test, `FuzzVerifyExport` for 60 s with no failure and no
+corpus file left in testdata, and `go test -race ./...` over every package with tests
+(36).
+
+**Lint.** golangci-lint v2.14.0 with the repository's configuration, for GOOS linux,
+windows and darwin, reports 0 issues on the GREEN tree.
+
+**Mutants** (single lines on the GREEN code, never committed; the sha256 of verify.go equal
+before and after each; none survived; the leaf named first of those that failed):
+1. a change signs from size i+1: `export_right_after_install_verifies_under_old_key`.
+2. a change signs from size i+3: `change_verifies_final_under_new_key`.
+3. accept a key no ca_generation entry of role log records: `change_to_unlogged_key_refused`.
+4. accept an equal generation (`<` for `<=`): `change_to_earlier_generation_refused`.
+5. accept an earlier generation: `change_to_earlier_generation_refused`.
+6. the first log key not counted (`addFirstLogKey` skipped): `change_back_to_generation_1_refused`.
+7. the algorithm not compared: `change_alg_or_custody_differs_refused`.
+8. the custody not compared: `change_alg_or_custody_differs_refused`.
+9. `Previous` opened under the end bundle's key: `previous_before_change_verifies`.
+10. every size under the first key: `change_verifies_final_under_new_key`.
+11. only the last key considered after the first: `two_changes_three_segments_verify`.
+12. the claimed size ignored (always the end bundle's key):
+    `export_right_after_install_verifies_under_old_key`.
+13. the generation in force not advanced at a change: `change_to_earlier_generation_refused`.
+
+**UNVERIFIED.**
+- No signer writes a log-key change yet (S6), so every log with a change here is built by
+  the test fixture. An export taken from a real signer across a change is first verified in
+  S8's end-to-end lane.
+- When a checkpoint's text cannot be read, it is opened under the end bundle's key. That
+  key is only there so `OpenCheckpoint` gives its refusal; no key could open such a note.
+  No test of this slice reaches that path, and none could tell which key it used, since the
+  outcome is the same under every key.
+
+**Deviations.**
+1. `addFirstLogKey` is beyond the plan's text. It is how "a log without ca_init counts the
+   first bundle's log key as generation 1, so a return to it is refused either way" holds
+   against a re-logged key (see above).
+2. The plan's `change_alg_or_custody_differs_refused` reaches the algorithm only through a
+   hand-built registry, as above.
+3. The equal-generation case needs a ca_init entry whose log key differs from the genesis
+   bundle's, which no signer writes. It is the only log in which `<=` and `<` differ.
+
+go.mod and go.sum are unchanged; `golang.org/x/mod` was already required.
