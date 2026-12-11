@@ -63,6 +63,11 @@ type verifyResult struct {
 	InstallationID string `json:"installation_id"`
 	// LastEntryMicros is the last entry's leaf time (03-14c, F10).
 	LastEntryMicros uint64 `json:"last_entry_time_micros"`
+	// CheckpointKey is the fingerprint of the log key that signed the
+	// final checkpoint, and EndsAtChange says the export ends at a
+	// log-key change, whose seal that checkpoint is (03-13b).
+	CheckpointKey string `json:"checkpoint_key"`
+	EndsAtChange  bool   `json:"ends_at_change"`
 }
 
 // auditClock is the clock of audit verify and revoke recover, which they
@@ -147,6 +152,9 @@ func runAuditVerify(_ context.Context, args []string, stdout, stderr io.Writer) 
 		time.UnixMicro(int64(res.LastEntryMicros)).UTC().Format(time.RFC3339Nano), res.Entries-1); err != nil { //nolint:gosec // G115: for display only
 		return err
 	}
+	if err := printCheckpointSigner(stdout, res); err != nil {
+		return err
+	}
 	_, err = io.WriteString(stdout,
 		"not checked: that each issuance was authorized by the policy's admins (the log keeps their evidence, not the signed request it covers)\n")
 	return err
@@ -195,9 +203,18 @@ func printVerifyOK(w io.Writer, res verifyResult, rep *audit.Report) error {
 }
 
 // printCheckpointSigner prints the line naming the log key that signed the
-// final checkpoint (03-13b).
-func printCheckpointSigner(_ io.Writer, _ verifyResult) error {
-	return nil
+// final checkpoint (03-13b, owner decision 2026-12-11). An export that
+// ends at a log-key change is vouched for by the old key alone: its final
+// checkpoint is the change's seal, and the new key signed nothing in it.
+func printCheckpointSigner(w io.Writer, res verifyResult) error {
+	var err error
+	if res.EndsAtChange {
+		_, err = fmt.Fprintf(w, "checkpoint signed by: %s (the previous log key: this export ends at trust bundle v%d, which changes the log key to %s, "+
+			"so its final checkpoint is the old key's seal and the new key has signed nothing in this export)\n", res.CheckpointKey, res.Bundle, res.LogKey)
+	} else {
+		_, err = fmt.Fprintf(w, "checkpoint signed by: %s (the log key of the trust bundle in force)\n", res.CheckpointKey)
+	}
+	return err
 }
 
 // verifyResultOf is the summary of rep that the text and JSON outputs
@@ -222,6 +239,10 @@ func verifyResultOf(rep *audit.Report) verifyResult {
 	if rep.LogKey != nil {
 		res.LogKey = ssh.FingerprintSHA256(rep.LogKey)
 	}
+	if rep.CheckpointKey != nil {
+		res.CheckpointKey = ssh.FingerprintSHA256(rep.CheckpointKey)
+	}
+	res.EndsAtChange = rep.EndsAtChange
 	if rep.Bundle != nil {
 		res.InstallationID = rep.Bundle.InstallationID
 	}

@@ -264,9 +264,10 @@ func (r *generationRegistry) addFirstLogKey(pub ssh.PublicKey) {
 // algorithm and custody, above inForce. Every refusal is
 // log_key_not_newer, the name the signer's install gives the same rule
 // once it accepts a log-key change (03-13b S6).
-// Through Verify the algorithm is equal whenever the key is, since
 // Validate binds b's log algorithm, and addGeneration a ca_generation's,
-// to the key's type; only a registry built by hand reaches that refusal.
+// to the key's type, but addInit records a ca_init entry's keys as they
+// are, so a ca_init entry that records the log key under another
+// algorithm reaches the algorithm refusal through Verify.
 func (r *generationRegistry) logChange(b *trust.Bundle, pub, old ssh.PublicKey, inForce uint32) (uint32, error) {
 	change := fmt.Sprintf("trust bundle v%d changes the log key from %s (generation %d in force) to %s",
 		b.Version, ssh.FingerprintSHA256(old), inForce, ssh.FingerprintSHA256(pub))
@@ -401,8 +402,8 @@ func (r *generationRegistry) checkLoggedGenerations(b *trust.Bundle) error {
 // CA entry that is not active, a switch included, issued after
 // 1970-01-01T00:05:00Z is refused issued_at_after_install_leaf. A leaf
 // time of 2^64 - 1 would pass every issued_at and must never stand in for
-// an unknown one. The size rule's log keys are Verify's, which knows each
-// entry's index.
+// an unknown one. The size rule's log keys and the seals they demand are
+// Verify's, which knows each entry's index and the checkpoint line.
 func (a *anchor) install(body *tlog.BundleInstallBody, opts Options) error {
 	return a.installAt(body, opts, 0)
 }
@@ -1096,23 +1097,26 @@ func certTypeName(t uint32) string {
 // bundle_install entry is at index i signs from size i+2, so the
 // checkpoint of size i+1, the first to cover the change, is the old key's:
 // the old key seals the history it signed, and every later checkpoint is
-// the new key's.
+// the new key's. An export carries that seal for every change below its
+// final size (checkSeals).
 type logKeysBySize []logKeyFrom
 
-// logKeyFrom is a log key and the smallest checkpoint size it signs.
+// logKeyFrom is a log key, the smallest checkpoint size it signs and the
+// version of the trust bundle that installed it.
 type logKeyFrom struct {
-	size uint64
-	key  ssh.PublicKey
+	size    uint64
+	key     ssh.PublicKey
+	version uint64
 }
 
-// install records key, the log key of the bundle in force after the
-// bundle_install entry at index.
-func (s *logKeysBySize) install(index uint64, key ssh.PublicKey) {
+// install records key, the log key of trust bundle version, in force
+// after the bundle_install entry at index.
+func (s *logKeysBySize) install(index uint64, key ssh.PublicKey, version uint64) {
 	switch n := len(*s); {
 	case n == 0:
-		*s = append(*s, logKeyFrom{0, key})
+		*s = append(*s, logKeyFrom{0, key, version})
 	case !bytes.Equal((*s)[n-1].key.Marshal(), key.Marshal()):
-		*s = append(*s, logKeyFrom{index + 2, key})
+		*s = append(*s, logKeyFrom{index + 2, key, version})
 	}
 }
 
@@ -1133,39 +1137,115 @@ func (s logKeysBySize) at(n uint64) ssh.PublicKey {
 // is opened under the last key only for OpenCheckpoint's refusal.
 func (s logKeysBySize) open(msg []byte) (tlog.Checkpoint, error) {
 	key := s[len(s)-1].key
-	size, claimed := claimedSize(msg)
-	if claimed {
-		key = s.at(size)
+	claim, ok := claimed(msg)
+	if ok {
+		key = s.at(claim.Size)
 	}
 	v, err := tlog.NewNoteVerifier(tlog.Origin(key), key)
 	if err != nil {
 		return tlog.Checkpoint{}, fmt.Errorf("log key %s: %w", ssh.FingerprintSHA256(key), err)
 	}
 	cp, err := tlog.OpenCheckpoint(msg, v)
-	if err != nil && claimed {
-		return tlog.Checkpoint{}, fmt.Errorf("its size %d picks the log key %s under the size rule: %w", size, ssh.FingerprintSHA256(key), err)
+	if err != nil && ok {
+		return tlog.Checkpoint{}, fmt.Errorf("its size %d picks the log key %s under the size rule: %w", claim.Size, ssh.FingerprintSHA256(key), err)
 	}
 	return cp, err
 }
 
-// claimedSize reads the size a checkpoint note claims, without checking
-// any signature: note.Open with no verifier returns a well-formed note
-// inside its UnverifiedNoteError, and its text is parsed as
-// OpenCheckpoint parses it.
-func claimedSize(msg []byte) (uint64, bool) {
+// change names the change s[j], j >= 1: its bundle version, its install
+// entry and the old key.
+func (s logKeysBySize) change(j int) string {
+	return fmt.Sprintf("trust bundle v%d, installed at entry %d, changes the log key from %s",
+		s[j].version, s[j].size-2, ssh.FingerprintSHA256(s[j-1].key))
+}
+
+// sealedBy returns the change j >= 1 whose seal has size n, the change
+// installed at entry n-1, or 0 when there is none.
+func (s logKeysBySize) sealedBy(n uint64) int {
+	for j := 1; j < len(s); j++ {
+		if s[j].size == n+1 {
+			return j
+		}
+	}
+	return 0
+}
+
+// checkSeals checks the seals on the checkpoint line of an export whose
+// final checkpoint has size n and whose leaf hashes are hashes (owner
+// decisions, 2026-12-11). Every change below n needs its seal: the
+// checkpoint of size i+1, where i is its install entry, signed by the old
+// key under the old key's origin, whose root is the root of the first i+1
+// leaves. A change at the last leaf needs none: the final checkpoint,
+// which the size rule gives to the old key, is its seal. The seals come
+// in ascending size, and one that seals no change below n is refused.
+// Every refusal is log_key_change_unsealed.
+func (s logKeysBySize) checkSeals(seals []string, n uint64, hashes [][]byte) error {
+	sealed := map[int]bool{}
+	var last uint64
+	for e, msg := range seals {
+		claim, ok := claimed([]byte(msg))
+		if !ok {
+			return fmt.Errorf("log_key_change_unsealed: seal %d of the checkpoint line is not a checkpoint note", e)
+		}
+		if e > 0 && claim.Size <= last {
+			return fmt.Errorf("log_key_change_unsealed: the seal of size %d repeats an earlier seal or follows a larger one", claim.Size)
+		}
+		last = claim.Size
+		if claim.Size >= n {
+			return fmt.Errorf("log_key_change_unsealed: the seal of size %d is not below the final size %d", claim.Size, n)
+		}
+		j := s.sealedBy(claim.Size)
+		if j == 0 {
+			return fmt.Errorf("log_key_change_unsealed: the seal of size %d seals no log-key change", claim.Size)
+		}
+		old := s[j-1].key
+		v, err := tlog.NewNoteVerifier(tlog.Origin(old), old)
+		if err != nil {
+			return fmt.Errorf("log_key_change_unsealed: %s: %w", s.change(j), err)
+		}
+		cp, err := tlog.OpenCheckpoint([]byte(msg), v)
+		if err != nil {
+			return fmt.Errorf("log_key_change_unsealed: %s, and its seal of size %d: %w", s.change(j), claim.Size, err)
+		}
+		tree, err := tlog.FromHashes(hashes[:cp.Size])
+		if err != nil {
+			return err
+		}
+		root, err := tree.Root()
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(root, cp.Root) {
+			return fmt.Errorf("log_key_change_unsealed: %s, but the root of its seal is not the root of the first %d entries", s.change(j), cp.Size)
+		}
+		sealed[j] = true
+	}
+	for j := 1; j < len(s); j++ {
+		if s[j].size-1 < n && !sealed[j] {
+			return fmt.Errorf("log_key_change_unsealed: %s, but the checkpoint line carries no seal of size %d by that key", s.change(j), s[j].size-1)
+		}
+	}
+	return nil
+}
+
+// claimed reads the checkpoint a note claims, without checking any
+// signature: note.Open with no verifier returns a well-formed note inside
+// its UnverifiedNoteError, and its text is parsed as OpenCheckpoint
+// parses it.
+func claimed(msg []byte) (tlog.Checkpoint, bool) {
 	if len(msg) > tlog.MaxCheckpoint {
-		return 0, false
+		return tlog.Checkpoint{}, false
 	}
 	_, err := note.Open(msg, note.VerifierList())
 	var unverified *note.UnverifiedNoteError
 	if !errors.As(err, &unverified) {
-		return 0, false
+		return tlog.Checkpoint{}, false
 	}
 	cp, err := tlog.ParseCheckpointText(unverified.Note.Text)
 	if err != nil {
-		return 0, false
+		return tlog.Checkpoint{}, false
 	}
-	return cp.Size, true
+	return cp, true
 }
 
 // Verify checks an export read from r. Its only trust anchors are the
@@ -1263,7 +1343,15 @@ func claimedSize(msg []byte) (uint64, bool) {
 //     the root-signed bundle in force after the first n-1 entries, so an
 //     export that ends at a change's install entry is the old key's (the
 //     seal) and every longer one the new key's. Report.LogKey is the log
-//     key of the bundle in force at the end in either case
+//     key of the bundle in force at the end in either case,
+//     Report.CheckpointKey the key that signed the checkpoint, and
+//     Report.EndsAtChange says the export ends at a change's install entry
+//   - every log-key change below that size carries its seal on the
+//     checkpoint line (owner decisions, 2026-12-11): the old key's
+//     checkpoint, under the old key's origin, of exactly the size that
+//     first covers its install entry, whose root is recomputed from those
+//     entries; seals come in ascending size and each seals a change below
+//     the final size, else log_key_change_unsealed (checkSeals)
 //   - with opts.Previous, that checkpoint is signed by the log key the size
 //     rule picks for its own size, and the log neither shrank nor rewrote
 //     the entries it covered
@@ -1311,6 +1399,7 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 		dirState   directoryInForce
 		hashes     [][]byte
 		checkpoint []byte
+		seals      []string
 		lineNo     int
 		lastTime   uint64
 		lastIndex  uint64
@@ -1343,7 +1432,7 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 			if err := checkLineKeys(sc.Bytes(), nil); err != nil {
 				return nil, fmt.Errorf("audit: line %d: %w", lineNo, err)
 			}
-			checkpoint = []byte(line.Checkpoint)
+			checkpoint, seals = []byte(line.Checkpoint), line.Seals
 			continue
 		}
 		want := tree.Size()
@@ -1392,7 +1481,7 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 			if err := trustState.installAt(body, opts, leaf.TimeMicros); err != nil {
 				return nil, fmt.Errorf("audit: entry %d: %w", want, err)
 			}
-			logKeys.install(want, trustState.logKey)
+			logKeys.install(want, trustState.logKey, trustState.bundle.Version)
 			// The policy in force may have changed: re-check the directory
 			// in force under it, once, for every later login_issue entry.
 			dirState.recheck(trustState.bundle, trustState.policy)
@@ -1677,6 +1766,9 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 	if !bytes.Equal(root, cp.Root) {
 		return nil, errors.New("audit: root mismatch: the entries do not reproduce the signed checkpoint")
 	}
+	if err := logKeys.checkSeals(seals, cp.Size, hashes); err != nil {
+		return nil, fmt.Errorf("audit: checkpoint line: %w", err)
+	}
 	if opts.Previous != nil {
 		prev, err := logKeys.open(opts.Previous)
 		if err != nil {
@@ -1727,6 +1819,8 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 	rep.Size, rep.Root = cp.Size, root
 	rep.BundleVersion, rep.PolicyVersion, rep.LogKey = trustState.bundle.Version, trustState.policy.Version, trustState.logKey
 	rep.AnchorVersion = trustState.anchorVersion
+	rep.CheckpointKey = logKeys.at(cp.Size)
+	rep.EndsAtChange = len(logKeys) > 1 && logKeys[len(logKeys)-1].size == cp.Size+1
 	rep.Revocations, rep.RevokedEntries, rep.KRLPublishes, rep.KRLVersion = revs.revokes, revs.revokedEntries, revs.publishes, revs.krlVersion
 	rep.PendingNegativeProbes = pendingNegatives
 	rep.Recoveries, rep.LastKRL, rep.Bundle = revs.recoveries, revs.lastKRL, trustState.bundle
@@ -1934,7 +2028,8 @@ var forgetOnlyKeys = map[string]bool{
 // key checks alone do not cover such a reader (03-14c; PR #75 review). It
 // parses the line with a token decoder and refuses a key that occurs twice
 // in one object at any depth, after unescaping, and a top-level key other
-// than "index", "leaf", "decoded" and "checkpoint" written exactly so. On
+// than "index", "leaf", "decoded", "checkpoint" and "seals" (which
+// parseLine allows on the checkpoint line only) written exactly so. On
 // a leaf line (leaf not nil) decoded must be an object whose "kind" is the
 // name of the leaf's kind, and on a line of another kind than host_forget
 // no key of forgetOnlyKeys may occur at any depth. No key of topOnlyKeys
@@ -1970,7 +2065,7 @@ func checkLineKeys(text []byte, leaf *tlog.Leaf) error {
 	}
 	for k := range top {
 		switch k {
-		case "index", "leaf", "decoded", "checkpoint":
+		case "index", "leaf", "decoded", "checkpoint", "seals":
 		default:
 			return fmt.Errorf("its key %q is not one export writes (%s)", k, what)
 		}
@@ -2339,9 +2434,15 @@ func parseLine(b []byte) (*ExportLine, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing data after the JSON object")
 	}
+	// "seals", even as null, is a key of the checkpoint line only, with at
+	// least one seal (03-13b): a json.RawMessage keeps a null.
+	var present struct {
+		Seals json.RawMessage `json:"seals"`
+	}
+	hasSeals := json.Unmarshal(b, &present) == nil && present.Seals != nil
 	switch {
-	case l.Checkpoint != "" && l.Index == nil && l.Leaf == "" && l.Decoded == nil:
-	case l.Checkpoint == "" && l.Index != nil && l.Leaf != "":
+	case l.Checkpoint != "" && l.Index == nil && l.Leaf == "" && l.Decoded == nil && (!hasSeals || len(l.Seals) > 0):
+	case l.Checkpoint == "" && l.Index != nil && l.Leaf != "" && !hasSeals:
 	default:
 		return nil, errors.New("neither a leaf line nor a checkpoint line")
 	}
