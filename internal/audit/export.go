@@ -54,12 +54,15 @@ import (
 )
 
 // ExportLine is one line of an export: a leaf line (Index, Leaf, Decoded)
-// or the checkpoint line (Checkpoint only).
+// or the checkpoint line (Checkpoint, and Seals when the log changes its
+// log key below the checkpoint's size: the old key's checkpoint that
+// first covers each change, in ascending size, 03-13b).
 type ExportLine struct {
 	Index      *uint64         `json:"index,omitempty"`
 	Leaf       string          `json:"leaf,omitempty"`
 	Decoded    json.RawMessage `json:"decoded,omitempty"`
 	Checkpoint string          `json:"checkpoint,omitempty"`
+	Seals      []string        `json:"seals,omitempty"`
 }
 
 // LogSource reads a consistent snapshot of a log: fn is called for every

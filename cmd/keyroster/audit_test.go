@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/Labontese/keyroster/internal/audit"
 	"github.com/Labontese/keyroster/internal/krl"
 	"github.com/Labontese/keyroster/internal/tlog"
@@ -295,6 +297,60 @@ func TestVerifyOutputCAGenerations(t *testing.T) {
 		lines := strings.Split(strings.TrimSpace(s), "\n")
 		if strings.Contains(s, "CA generations") || len(lines) != 3 || lines[2] != "probe certificates: 7, negative probes no published KRL lists yet: 3" {
 			t.Fatalf("output %q, want no CA generations line", s)
+		}
+	})
+}
+
+// TestAuditVerifyCheckpointSigner (03-13b, owner decision 2026-12-11):
+// right after the last entry time line, audit verify names the log key
+// that signed the final checkpoint, and for an export that ends at a
+// log-key change says that this checkpoint is the old key's seal and the
+// new key has signed nothing in it; --json carries checkpoint_key and
+// ends_at_change.
+func TestAuditVerifyCheckpointSigner(t *testing.T) {
+	e := newDirEnv(t, 1, 1)
+	t.Run("single_key_names_log_key", func(t *testing.T) {
+		b := newLogBuilder(t, e, nil)
+		b.issue(trust.RoleUser)
+		export := b.export(-1)
+		args := []string{"audit", "verify", "--threshold", "1", "--installation-id", e.bundle.InstallationID}
+		for _, p := range e.cfg.TrustPins {
+			args = append(args, "--pin", p)
+		}
+		code, out, errOut := run(t, append(args, "--json", export)...)
+		var res map[string]any
+		if code != 0 || json.Unmarshal([]byte(out), &res) != nil {
+			t.Fatalf("--json: exit %d:\n%s%s", code, out, errOut)
+		}
+		logKey, _ := res["log_key"].(string)
+		if !strings.HasPrefix(logKey, "SHA256:") || res["checkpoint_key"] != logKey || res["ends_at_change"] != false {
+			t.Fatalf("--json %s, want checkpoint_key equal to log_key and ends_at_change false", out)
+		}
+		code, out, errOut = run(t, append(args, export)...)
+		if line := lineAfter(out, "last entry time: "); code != 0 || line != "checkpoint signed by: "+logKey+" (the log key of the trust bundle in force)" {
+			t.Fatalf("exit %d, line after last entry time %q, want the checkpoint's signer %s:\n%s%s", code, line, logKey, out, errOut)
+		}
+	})
+	t.Run("ends_at_change_names_old_key", func(t *testing.T) {
+		old, next := signerOf(t, e, "log").PublicKey(), signerOf(t, e, "user").PublicKey()
+		rep := &audit.Report{Counts: map[tlog.Kind]uint64{}, IssuedByCA: map[string]int{}, BundleVersion: 3,
+			LogKey: next, CheckpointKey: old, EndsAtChange: true}
+		res := verifyResultOf(rep)
+		var b bytes.Buffer
+		if err := printCheckpointSigner(&b, res); err != nil {
+			t.Fatal(err)
+		}
+		want := "checkpoint signed by: " + ssh.FingerprintSHA256(old) + " (the previous log key: this export ends at trust bundle v3, which changes the log key to " +
+			ssh.FingerprintSHA256(next) + ", so its final checkpoint is the old key's seal and the new key has signed nothing in this export)\n"
+		if b.String() != want {
+			t.Fatalf("line %q, want %q", b.String(), want)
+		}
+		js, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(js), `"checkpoint_key":"`+ssh.FingerprintSHA256(old)+`"`) || !strings.Contains(string(js), `"ends_at_change":true`) {
+			t.Fatalf("--json %s, want checkpoint_key the old key and ends_at_change true", js)
 		}
 	})
 }
