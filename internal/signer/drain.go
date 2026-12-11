@@ -141,7 +141,7 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 	}
 	// The install's log walk feeds the drain scan, and opens and checks
 	// previous once it knows the log's size and its log keys (03-12e,
-	// 03-13b); an earlier log key it needs opens through be.
+	// 03-13b); an earlier log key previous needs opens through be.
 	lw, err := newLogWriterWith(ctx, db, logKey, clock, rebuildOptions{drain: true, previous: previous, keys: be})
 	if err != nil {
 		return nil, nil, err
