@@ -748,7 +748,19 @@ func rawAppend(t *testing.T, e *genEnv, key ssh.Signer, kind tlog.Kind, body []b
 	if err != nil {
 		t.Fatal(err)
 	}
-	enc, err := tlog.MarshalLeaf(tlog.Leaf{Index: tree.Size(), TimeMicros: micros(time.Now()), Kind: kind, Body: body})
+	// The leaf time never falls behind its predecessor's, as appendLocked
+	// raises it, so a clock stepped back does not make the log refused.
+	at := micros(time.Now())
+	if err := e.db.ForEachLeaf(ctx, func(_ uint64, leaf []byte) error {
+		l, err := tlog.DecodeLeaf(leaf)
+		if err == nil {
+			at = max(at, l.TimeMicros)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	enc, err := tlog.MarshalLeaf(tlog.Leaf{Index: tree.Size(), TimeMicros: at, Kind: kind, Body: body})
 	if err != nil {
 		t.Fatal(err)
 	}
