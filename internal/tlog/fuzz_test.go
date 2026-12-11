@@ -27,6 +27,8 @@ func FuzzDecodeLeaf(f *testing.F) {
 	f.Add(EncodeLeaf(machineIssue))
 	caGeneration, caGenerationBody := caGenerationVector(f)
 	f.Add(EncodeLeaf(caGeneration))
+	handover, handoverBody := logKeyHandoverVector(f)
+	f.Add(EncodeLeaf(handover))
 	f.Add(EncodeLeaf(issue))
 	f.Add(EncodeLeaf(dirInstall))
 	f.Add(EncodeLeaf(login))
@@ -50,6 +52,7 @@ func FuzzDecodeLeaf(f *testing.F) {
 		probeIssueBody,
 		machineIssueBody,
 		caGenerationBody,
+		handoverBody,
 	} {
 		body, err := b.Encode()
 		if err != nil {
@@ -57,7 +60,7 @@ func FuzzDecodeLeaf(f *testing.F) {
 		}
 		for _, k := range []Kind{KindIssue, KindRefusal, KindRefusalSummary, KindClockRegression, KindCAInit, KindBundleInstall,
 			KindDirectoryInstall, KindLoginIssue, KindRevoke, KindKRLPublish, KindRevocationRecovery, KindHostForget, KindHostIssue,
-			KindProbeIssue, KindMachineIssue, KindCAGeneration} {
+			KindProbeIssue, KindMachineIssue, KindCAGeneration, KindLogKeyHandover} {
 			f.Add(EncodeLeaf(Leaf{Index: 1, TimeMicros: 2, Kind: k, Body: body}))
 		}
 	}
@@ -107,6 +110,8 @@ func FuzzDecodeLeaf(f *testing.F) {
 			body, err = DecodeMachineIssueBody(l.Body)
 		case KindCAGeneration:
 			body, err = DecodeCAGenerationBody(l.Body)
+		case KindLogKeyHandover:
+			body, err = DecodeLogKeyHandoverBody(l.Body)
 		default:
 			t.Fatalf("DecodeLeaf accepted kind %d", l.Kind)
 		}

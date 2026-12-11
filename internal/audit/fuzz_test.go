@@ -108,6 +108,18 @@ func FuzzVerifyExport(f *testing.F) {
 		f.Fatalf("the log-key change seed does not verify under the pins: %v", err)
 	}
 	f.Add([]byte(across))
+	// A log-key change followed by its log_key_handover entry (03-13b S6h).
+	hr := rotationLogWith(f, fx.root, true, 0)
+	hk := newSigner(f, "ed25519")
+	hr.add(tlog.KindCAGeneration, caGenBody(f, "log", 2, hk.PublicKey()))
+	hr.change(hk, "agent")
+	hr.handover()
+	hr.addRefusal()
+	handover := hr.exportUnder(hk, len(hr.leaves))
+	if _, err := Verify(strings.NewReader(handover), Options{Pins: pins, Threshold: 1}); err != nil {
+		f.Fatalf("the log_key_handover seed does not verify under the pins: %v", err)
+	}
+	f.Add([]byte(handover))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		rep, err := Verify(strings.NewReader(string(data)), Options{Pins: pins, Threshold: 1})
 		if err != nil {

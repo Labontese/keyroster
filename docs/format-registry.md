@@ -52,8 +52,9 @@ skips it. A kind is in use when it has a constant and `valid` accepts it.
 | 14 | in use | `KindCAGeneration` | `ca_generation` | 03-12 |
 | 15 | in use | `KindRevocationRecovery` | `revocation_recovery` | 03-06b |
 | 16 | in use | `KindHostForget` | `host_forget` | 03-08c |
+| 17 | in use | `KindLogKeyHandover` | `log_key_handover` | 03-13b |
 
-The next free kind is 17.
+The next free kind is 18.
 
 ## Wire message types
 

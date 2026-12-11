@@ -714,7 +714,7 @@ func TestRecoveryBody(t *testing.T) {
 		if !Kind(14).valid() {
 			t.Fatal("kind 14 is not valid; it is in use since 03-12")
 		}
-		for _, k := range []Kind{0, 17, 255} {
+		for _, k := range []Kind{0, 18, 255} { // 17 is in use since 03-13b
 			if _, err := MarshalLeaf(Leaf{Kind: k, Body: refusal}); !errors.Is(err, ErrMalformedLeaf) {
 				t.Fatalf("MarshalLeaf accepted kind %d", k)
 			}
@@ -786,8 +786,8 @@ func TestHostForgetLeafVector(t *testing.T) {
 // TestHostForgetBody (03-08c) covers the kind-16 body: it round-trips, and
 // the encoder and decoder refuse a request above MaxRequest, no request,
 // more than wire.MaxEvidence evidence items, an evidence item without a
-// type and trailing bytes. Kind 16 is of format v1, host_forget; 14 and
-// 17 are not.
+// type and trailing bytes. Kind 16 is of format v1, host_forget; 18 is
+// not (14 is in use since 03-12, 17 since 03-13b).
 func TestHostForgetBody(t *testing.T) {
 	leaf, body := hostForgetVector(t)
 	bodyCases(t, leaf, body, func(b []byte) (any, error) { return DecodeHostForgetBody(b) })
@@ -834,7 +834,7 @@ func TestHostForgetBody(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, k := range []Kind{17} { // 12 is in use since 03-10, 13 since 03-11, 14 since 03-12
+		for _, k := range []Kind{18} { // 12 is in use since 03-10, 13 since 03-11, 14 since 03-12, 17 since 03-13b
 			if _, err := DecodeLeaf(rawKindLeaf(t, Leaf{Kind: k, Body: refusal})); !errors.Is(err, ErrMalformedLeaf) {
 				t.Fatalf("DecodeLeaf accepted kind %d", k)
 			}
@@ -1370,6 +1370,108 @@ func TestCAGenerationLeafVector(t *testing.T) {
 		w.AddUint32LengthPrefixed(func(w *cryptobyte.Builder) { w.AddBytes(edPub) })
 		if !bytes.Equal(pub, w.BytesOrPanic()) {
 			t.Fatalf("the vector's key is %x", []byte(pub))
+		}
+	})
+}
+
+// seededKey is the SSH wire encoding of the Ed25519 key whose seed is the
+// 32 bytes first, first+1, ...
+func seededKey(t testing.TB, first byte) []byte {
+	t.Helper()
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = first + byte(i) //nolint:gosec // G115: i is below 32
+	}
+	pub, err := ssh.NewPublicKey(ed25519.NewKeyFromSeed(seed).Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub.Marshal()
+}
+
+// logKeyHandoverVector is a log_key_handover leaf (03-13b): trust bundle
+// v2 changes the log key from the Ed25519 key with seed 0x00..0x1f to the
+// one with seed 0x20..0x3f, at index 9.
+func logKeyHandoverVector(t testing.TB) (Leaf, *LogKeyHandoverBody) {
+	t.Helper()
+	body := &LogKeyHandoverBody{BundleVersion: 2, OldKey: seededKey(t, 0), NewKey: seededKey(t, 0x20)}
+	enc, err := body.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Leaf{Index: 9, TimeMicros: 1_700_000_000_000_009, Kind: KindLogKeyHandover, Body: enc}, body
+}
+
+// TestLogKeyHandoverBody (03-13b) covers the kind-17 body: it round-trips,
+// and the encoder and decoder refuse two equal keys, a key that does not
+// parse and short or trailing bytes. Kind 17 is of format v1,
+// log_key_handover.
+func TestLogKeyHandoverBody(t *testing.T) {
+	leaf, body := logKeyHandoverVector(t)
+	bodyCases(t, leaf, body, func(b []byte) (any, error) { return DecodeLogKeyHandoverBody(b) })
+	raw := func(version uint64, old, next []byte) []byte {
+		var c cryptobyte.Builder
+		c.AddUint64(version)
+		add16(&c, old)
+		add16(&c, next)
+		return c.BytesOrPanic()
+	}
+	t.Run("layout", func(t *testing.T) {
+		if !bytes.Equal(leaf.Body, raw(2, body.OldKey, body.NewKey)) {
+			t.Fatalf("the body is %x, want the version as uint64, then the old and the new key, uint16-length-prefixed", leaf.Body)
+		}
+	})
+	t.Run("equal_keys_refused", func(t *testing.T) {
+		b := LogKeyHandoverBody{BundleVersion: 2, OldKey: body.OldKey, NewKey: body.OldKey}
+		if _, err := b.Encode(); !errors.Is(err, ErrMalformedLeaf) {
+			t.Fatalf("Encode of two equal keys = %v", err)
+		}
+		if _, err := DecodeLogKeyHandoverBody(raw(2, body.OldKey, body.OldKey)); !errors.Is(err, ErrMalformedLeaf) {
+			t.Fatalf("DecodeLogKeyHandoverBody of two equal keys = %v", err)
+		}
+	})
+	t.Run("key_does_not_parse_refused", func(t *testing.T) {
+		junk := []byte("not a key")
+		truncated := body.NewKey[:len(body.NewKey)-1]
+		for name, keys := range map[string][2][]byte{
+			"old_junk":      {junk, body.NewKey},
+			"new_junk":      {body.OldKey, junk},
+			"old_empty":     {nil, body.NewKey},
+			"new_empty":     {body.OldKey, nil},
+			"new_truncated": {body.OldKey, truncated},
+			"new_trailing":  {body.OldKey, append(bytes.Clone(body.NewKey), 0)},
+		} {
+			b := LogKeyHandoverBody{BundleVersion: 2, OldKey: keys[0], NewKey: keys[1]}
+			if _, err := b.Encode(); !errors.Is(err, ErrMalformedLeaf) {
+				t.Fatalf("%s: Encode = %v", name, err)
+			}
+			if _, err := DecodeLogKeyHandoverBody(raw(2, keys[0], keys[1])); !errors.Is(err, ErrMalformedLeaf) {
+				t.Fatalf("%s: DecodeLogKeyHandoverBody = %v", name, err)
+			}
+		}
+	})
+	t.Run("short_or_trailing_bytes_refused", func(t *testing.T) {
+		for n := range len(leaf.Body) {
+			if _, err := DecodeLogKeyHandoverBody(leaf.Body[:n]); !errors.Is(err, ErrMalformedLeaf) {
+				t.Fatalf("DecodeLogKeyHandoverBody of the first %d bytes = %v", n, err)
+			}
+		}
+		for _, tail := range [][]byte{{0}, body.NewKey} {
+			if _, err := DecodeLogKeyHandoverBody(append(bytes.Clone(leaf.Body), tail...)); !errors.Is(err, ErrMalformedLeaf) {
+				t.Fatalf("DecodeLogKeyHandoverBody with %d trailing bytes = %v", len(tail), err)
+			}
+		}
+	})
+	t.Run("kind_name", func(t *testing.T) {
+		if KindLogKeyHandover != 17 || KindLogKeyHandover.String() != "log_key_handover" || !KindLogKeyHandover.valid() {
+			t.Fatalf("KindLogKeyHandover = %d %q valid %t", KindLogKeyHandover, KindLogKeyHandover, KindLogKeyHandover.valid())
+		}
+		refusal, err := (&RefusalBody{Reason: ReasonMalformed, Detail: "x"}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeLeaf(EncodeLeaf(Leaf{Kind: KindLogKeyHandover, Body: refusal})); !errors.Is(err, ErrMalformedLeaf) {
+			t.Fatalf("DecodeLeaf accepted a kind-17 leaf with a refusal body: %v", err)
 		}
 	})
 }
