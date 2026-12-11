@@ -670,7 +670,8 @@ func DecodeCAGenerationBody(data []byte) (*CAGenerationBody, error) {
 // LogKeyHandoverBody records the handover of a log-key change (kind 17,
 // 03-13b): the version of the trust bundle whose install changed the log
 // key, and the log key in force before it and the one it installs, each
-// in SSH wire format. Both keys parse and differ.
+// in SSH wire format. Each key is the canonical encoding of a plain public
+// key, no certificate, so two equal keys are equal bytes; the two differ.
 type LogKeyHandoverBody struct {
 	BundleVersion uint64
 	OldKey        []byte
@@ -678,8 +679,7 @@ type LogKeyHandoverBody struct {
 }
 
 func (b *LogKeyHandoverBody) check() error {
-	var keys [2]ssh.PublicKey
-	for i, raw := range [][]byte{b.OldKey, b.NewKey} {
+	for _, raw := range [][]byte{b.OldKey, b.NewKey} {
 		if len(raw) == 0 || len(raw) > maxCAInitField {
 			return fmt.Errorf("%w: log_key_handover key size", ErrMalformedLeaf)
 		}
@@ -687,9 +687,14 @@ func (b *LogKeyHandoverBody) check() error {
 		if err != nil {
 			return fmt.Errorf("%w: a log_key_handover key does not parse: %w", ErrMalformedLeaf, err)
 		}
-		keys[i] = pub
+		if _, ok := pub.(*ssh.Certificate); ok {
+			return fmt.Errorf("%w: a log_key_handover key is a certificate", ErrMalformedLeaf)
+		}
+		if !bytes.Equal(pub.Marshal(), raw) {
+			return fmt.Errorf("%w: a log_key_handover key is not canonically encoded", ErrMalformedLeaf)
+		}
 	}
-	if bytes.Equal(keys[0].Marshal(), keys[1].Marshal()) {
+	if bytes.Equal(b.OldKey, b.NewKey) {
 		return fmt.Errorf("%w: the old and the new log key of a log_key_handover are equal", ErrMalformedLeaf)
 	}
 	return nil
