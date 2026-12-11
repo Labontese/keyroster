@@ -10,7 +10,7 @@ affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
   tasks: 6         # S1, S2, S4, S3, S6a and S6h of 10
-  commits: 9       # git rev-list --count 4baf21e..HEAD on the S6h branch with this record: S1, S2, S4, S3 and S6a as merged, the toolchain pin (#138), S6h's RED and GREEN and this record
+  commits: 12      # git rev-list --count 4baf21e..HEAD on the S6h branch with this record: S1, S2, S4, S3 and S6a as merged, the toolchain pin (#138), S6h's RED, GREEN and first record, the second round's RED and GREEN, and this record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -726,7 +726,8 @@ go.sum are unchanged.
 
 Base: `296f420a887f6cda0af9c8def71a5a9bd42c9b9f` (origin/main, PR #140, which holds S1, S2,
 S4, S3 and S6a). Branch `p03/13b-s6h-handover-entry`. Commits: RED 432ad28, GREEN 273acc6,
-then this record.
+the first record 6c0e247; then a second round, RED 706621d and GREEN f7e5534 (each key a
+canonical plain key), and this record.
 
 **What changed.** Before S6h no leaf kind recorded the handover of a log-key change, and
 audit verify refused kind 17 as a kind it has no check for. Nothing writes the entry yet:
@@ -734,9 +735,11 @@ S6b's install will, right after the bundle_install entry of a change.
 - **Leaf kind 17, `log_key_handover`** (`KindLogKeyHandover`, `LogKeyHandoverBody`,
   internal/tlog/leaf.go). The body is the version of the trust bundle whose install changed
   the log key (uint64), then the old and the new log key in SSH wire encoding, each
-  uint16-length-prefixed and at most 8 KiB. The encoder and the strict decoder refuse a key
-  that does not parse, two keys that are equal (compared as parsed keys), and short or
-  trailing bytes; decode-then-encode reproduces the input. `Kind.valid` accepts 17, and
+  uint16-length-prefixed and at most 8 KiB. Each key must be the canonical wire encoding of
+  a plain public key: the encoder and the strict decoder refuse a key that does not parse, a
+  certificate, an encoding other than the parsed key's own (`Marshal`), two keys that are
+  equal (canonical encodings only, so equal keys are equal bytes), and short or trailing
+  bytes; decode-then-encode reproduces the input. `Kind.valid` accepts 17, and
   docs/format-registry.md lists it in use (03-13b) and names 18 as the next free kind. It
   records no certificate (`LeafCertificates`' default).
 - **audit verify** (`logKeysBySize.checkHandover`, internal/audit/verify.go) accepts the
@@ -763,9 +766,11 @@ S6b's install will, right after the bundle_install entry of a change.
 - TestLogKeyHandoverBody (new, internal/tlog/leaf_test.go): round trip, the layout, a
   trailing byte, a cut body through DecodeLeaf, `equal_keys_refused`,
   `key_does_not_parse_refused` (junk, empty, truncated and with a trailing byte, old or new
-  key), `short_or_trailing_bytes_refused` (every prefix, a trailing byte, a trailing key)
-  and `kind_name` (17, `log_key_handover`, valid; a kind-17 leaf with a refusal body is
-  refused).
+  key), `non_canonical_key_refused` (an RSA key whose exponent carries a leading zero byte,
+  old or new), `certificate_as_key_refused`, `two_encodings_of_one_key_refused` (an RSA key
+  and its padded encoding, refused as not canonical), `short_or_trailing_bytes_refused`
+  (every prefix, a trailing byte, a trailing key) and `kind_name` (17, `log_key_handover`,
+  valid; a kind-17 leaf with a refusal body is refused).
 - TestFormatRegistry with the registry's kind-17 row, and `every_kind_is_classified` with
   kind 17 as carrying no certificate.
 - TestVerifyLogKeyRotation (internal/audit/logkey_test.go) gains:
@@ -775,11 +780,18 @@ S6b's install will, right after the bundle_install entry of a change.
     its own handover counts two.
   - `handover_misplaced_refused`: as the first entry; after a bundle_install that changes no
     log key; after an issuance that follows the change; after the change's own handover.
-    Each twin without the misplaced entry verifies.
+    Each case but the first has a twin without the misplaced entry that verifies; the
+    first-entry case has none.
   - `handover_wrong_version_refused` (v1 and v3 for a change to v2) and
     `handover_wrong_keys_refused` (`swapped`, `third_old`, `third_new`).
+  - `handover_after_two_changes`: after a second change, a handover naming the first change's
+    version and keys is refused; after two changes in adjacent entries, the handover naming
+    the second verifies and one naming the first is refused.
+  - `handover_does_not_replace_seal`: a correct handover in an export whose seal is removed
+    is still refused `log_key_change_unsealed`.
   - `handover_line_fields_bound`: the export with the version, the old key's fingerprint or
-    the new key's fingerprint edited on the handover's line is refused, naming the line.
+    the new key's fingerprint edited on the handover's line, or with a field added to or
+    removed from it, is refused, naming the line.
 - FuzzDecodeLeaf and FuzzVerifyExport each gain a seed holding the entry; FuzzVerifyExport's
   seed is checked to verify.
 
@@ -790,10 +802,19 @@ kind 17 before the change, so even a hand-built leaf could only be refused as ma
 TestLogKeyHandoverBody tests the new exported type itself. The red is therefore a build
 error, for all four required tests alike.
 
+The second round's RED (706621d) ran on 6c0e247's code. Failed, each on an assertion:
+`non_canonical_key_refused` and `certificate_as_key_refused` (Encode accepted the key) and
+`two_encodings_of_one_key_refused` (refused as two equal keys, not as non-canonical).
+Passed before the change, as they test behaviour 273acc6 already had: the audit additions
+`handover_after_two_changes`, `handover_does_not_replace_seal` and the added and removed
+fields of `handover_line_fields_bound`.
+
 **GREEN** (273acc6, no test changed). TestLogKeyHandoverBody, TestFormatRegistry,
 TestLeafCertificates, TestRecoveryBody and TestHostForgetBody in internal/tlog, and
 TestVerifyLogKeyRotation in internal/audit, passed with -race; so did the whole of
-internal/tlog, internal/audit and cmd/keyroster.
+internal/tlog, internal/audit and cmd/keyroster. The second round's GREEN (f7e5534, no test
+changed): the same tlog tests passed with -race, as did the whole of internal/tlog and a
+10-second FuzzDecodeLeaf run that left no corpus file.
 
 **Mutants** (the plan's five, on 273acc6, never committed; the sha256 of verify.go and
 leaf.go equal before and after each; none survived; each kill is an assertion):
@@ -803,16 +824,21 @@ leaf.go equal before and after each; none survived; each kill is an assertion):
 2. its version not compared: `handover_wrong_version_refused`.
 3. its keys not compared: `handover_wrong_keys_refused/swapped`, `/third_old` and
    `/third_new`.
-4. the decoder accepting two equal keys (the equality test made false):
-   TestLogKeyHandoverBody/`equal_keys_refused`.
+4. the decoder accepting two equal keys (on 273acc6, the comparison of the parsed keys made
+   false): TestLogKeyHandoverBody/`equal_keys_refused`. Since f7e5534 the comparison is of
+   the bytes; this mutant was not run again on it.
 5. its rendered version left unbound (log_key_handover dropped from `checkForgetFields`'
    exact-line kinds): `handover_line_fields_bound`.
 
 **UNVERIFIED.**
-- No signer writes the entry (S6b), so every log holding it is built by the tests; that a
-  signer walk reads it as an entry that writes no row holds by reading the code.
-- A verifier from before S6h refuses an export holding the entry ("not verifiable by this
-  version"); that follows from its kind switch and is not run.
+- No signer writes the entry (S6b), so every log holding it is built by the tests. A signer
+  start, doctor, export-log and revoke recover on a log holding the entry: no signer test
+  logs one; that they read it as an entry that writes no row holds by reading the code.
+- A verifier from before S6h refuses an export holding the entry when it decodes the leaf,
+  not at its kind switch: at 296f420, `Verify` calls `tlog.DecodeLeaf`, whose body check
+  has no case for kind 17 and refuses it, so the refusal reads "audit: entry N: tlog:
+  malformed leaf: unknown kind 17", before the kind switch and its "not verifiable by this
+  version". That holds by reading the code at 296f420; it is not run.
 - The `err != nil` branches after `DecodeLogKeyHandoverBody` in Verify and in `decodeLeaf`
   cannot be reached: DecodeLeaf has already decoded the body strictly.
 
@@ -832,9 +858,10 @@ leaf.go equal before and after each; none survived; each kill is an assertion):
 4. Mutant 5's single line unbinds every rendered field of the handover's line, not the
    version alone: the line is bound as a whole. Mutant 4's first form, `if false`, did not
    compile (an unused import); the form run was the equality test followed by `&& false`.
-5. The decoder compares the two keys as parsed keys, so two encodings of one key are equal;
-   audit verify compares each key's bytes with the canonical encoding of the change's key.
+5. The plan's text said a verifier from before S6h refuses the entry with "not verifiable by
+   this version"; its sentence now names the decode refusal found at 296f420 (see
+   UNVERIFIED).
 
-Changed lines (committed, against `296f420`, before this record): 9 files, 392 insertions,
-11 deletions; code and tests 8 files, 390 insertions, 10 deletions, of which the tests 266
-insertions and 5 deletions. go.mod and go.sum are unchanged.
+Changed lines (committed, against `296f420`, before this record): code and tests 8 files,
+491 insertions, 10 deletions, of which the tests 362 insertions and 5 deletions. go.mod and
+go.sum are unchanged.
