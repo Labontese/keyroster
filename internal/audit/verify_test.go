@@ -977,6 +977,8 @@ func TestVerifyAnchoring(t *testing.T) {
 			return f, standardOpts(f)
 		}, "a changed policy must be version 2", nil},
 		{"log_key_change", func(t *testing.T) (*fixture, Options) {
+			// A change to a key no ca_generation entry of role log records
+			// (03-13b); TestVerifyLogKeyRotation covers accepted changes.
 			f := newBareFixture(t, "ed25519")
 			g := f.signDocs(f.genesis(), f.policy(), f.root)
 			f.addBundle(g)
@@ -985,7 +987,7 @@ func TestVerifyAnchoring(t *testing.T) {
 				b.Log = trust.LogEntry{Key: trust.FormatKey(newLog.PublicKey()), Alg: newLog.PublicKey().Type(), Custody: "agent", Origin: tlog.Origin(newLog.PublicKey())}
 			}), f.policy(), f.root))
 			return f, standardOpts(f)
-		}, "log key change unsupported", nil},
+		}, "no ca_generation entry of role log records", nil},
 		{"successor_ca_rotation_checked", func(t *testing.T) (*fixture, Options) {
 			// A successor makes another key the active user CA, which the
 			// chain rule refuses (03-12b): an entry other than a next one
