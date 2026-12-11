@@ -99,6 +99,15 @@ func FuzzVerifyExport(f *testing.F) {
 		f.Fatalf("the carried-certificate seed does not verify under the pins: %v", err)
 	}
 	f.Add([]byte(join(carried)))
+	// A log-key change (03-13b): a log under the same root whose final
+	// checkpoint is the new key's, with the old key's seal on its line.
+	rot := rotationLogWith(f, fx.root, true, 1)
+	rot.addRefusal()
+	across := rot.exportUnder(rot.keys[1], len(rot.leaves))
+	if _, err := Verify(strings.NewReader(across), Options{Pins: pins, Threshold: 1}); err != nil {
+		f.Fatalf("the log-key change seed does not verify under the pins: %v", err)
+	}
+	f.Add([]byte(across))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		rep, err := Verify(strings.NewReader(string(data)), Options{Pins: pins, Threshold: 1})
 		if err != nil {

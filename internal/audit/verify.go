@@ -130,6 +130,13 @@ type Report struct {
 	BundleVersion uint64
 	PolicyVersion uint64
 	LogKey        ssh.PublicKey
+	// CheckpointKey is the log key that signed the final checkpoint, the
+	// one the size rule picks (03-13b). EndsAtChange is set when the last
+	// entry installs a log-key change: CheckpointKey is then the old key,
+	// whose checkpoint is the change's seal, and LogKey, the new key, has
+	// signed nothing in the export.
+	CheckpointKey ssh.PublicKey
+	EndsAtChange  bool
 	// AnchorVersion is the version of the first trust bundle in the log
 	// whose root set and threshold are exactly the pins (the anchor).
 	AnchorVersion uint64

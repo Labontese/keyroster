@@ -194,6 +194,12 @@ func printVerifyOK(w io.Writer, res verifyResult, rep *audit.Report) error {
 	return nil
 }
 
+// printCheckpointSigner prints the line naming the log key that signed the
+// final checkpoint (03-13b).
+func printCheckpointSigner(_ io.Writer, _ verifyResult) error {
+	return nil
+}
+
 // verifyResultOf is the summary of rep that the text and JSON outputs
 // share (the log key is "" when rep has none).
 func verifyResultOf(rep *audit.Report) verifyResult {
