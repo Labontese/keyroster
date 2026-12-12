@@ -16,6 +16,7 @@
 package tlog
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -54,7 +55,10 @@ type Kind uint8
 // v1 in Phase 3 (03-11): MachineIssue records a machine certificate issued
 // by proof of possession of the machine's key. Kind 14 joined format v1 in
 // Phase 3 (03-12), taking its reserved number: CAGeneration records a CA
-// key generation that keyroster-signer ca-rotate prepare created.
+// key generation that keyroster-signer ca-rotate prepare created. Kind 17
+// joined format v1 in Phase 3 (03-13b), next after 16: LogKeyHandover is
+// the new log key's first entry, right after the bundle_install entry that
+// changes the log key.
 // A reader that has no check for a kind must refuse it, never
 // skip it (audit verify does). docs/format-registry.md allocates the
 // numbers; TestFormatRegistry fails when it and these constants disagree.
@@ -83,6 +87,9 @@ const (
 	KindRevocationRecovery Kind = 15
 	// 16 (03-08c) comes after 15.
 	KindHostForget Kind = 16
+	// KindLogKeyHandover (03-13b) comes after 16: the handover of a
+	// log-key change (LogKeyHandoverBody).
+	KindLogKeyHandover Kind = 17
 )
 
 // String returns the kind name used in exports and reports.
@@ -120,15 +127,17 @@ func (k Kind) String() string {
 		return "revocation_recovery"
 	case KindHostForget:
 		return "host_forget"
+	case KindLogKeyHandover:
+		return "log_key_handover"
 	default:
 		return fmt.Sprintf("unknown(%d)", uint8(k))
 	}
 }
 
 // valid reports whether k is a kind of format v1. It is an explicit set:
-// 1 to 16 (kind 14 since 03-12).
+// 1 to 17 (kind 14 since 03-12, 17 since 03-13b).
 func (k Kind) valid() bool {
-	return (k >= KindIssue && k <= KindCAGeneration) || k == KindRevocationRecovery || k == KindHostForget
+	return (k >= KindIssue && k <= KindCAGeneration) || k == KindRevocationRecovery || k == KindHostForget || k == KindLogKeyHandover
 }
 
 // Size limits enforced by the encoders and the strict decoders.
@@ -257,6 +266,8 @@ func checkBody(k Kind, body []byte) error {
 		_, err = DecodeMachineIssueBody(body)
 	case KindCAGeneration:
 		_, err = DecodeCAGenerationBody(body)
+	case KindLogKeyHandover:
+		_, err = DecodeLogKeyHandoverBody(body)
 	default:
 		err = fmt.Errorf("%w: unknown kind %d", ErrMalformedLeaf, k)
 	}
@@ -652,6 +663,67 @@ func DecodeCAGenerationBody(data []byte) (*CAGenerationBody, error) {
 	b.Role, b.PublicKey, b.Alg, b.Custody = string(role), pub, string(alg), string(custody)
 	if err := b.check(); err != nil {
 		return nil, ErrMalformedLeaf
+	}
+	return &b, nil
+}
+
+// LogKeyHandoverBody records the handover of a log-key change (kind 17,
+// 03-13b): the version of the trust bundle whose install changed the log
+// key, and the log key in force before it and the one it installs, each
+// in SSH wire format. Each key is the canonical encoding of a plain public
+// key, no certificate, so two equal keys are equal bytes; the two differ.
+type LogKeyHandoverBody struct {
+	BundleVersion uint64
+	OldKey        []byte
+	NewKey        []byte
+}
+
+func (b *LogKeyHandoverBody) check() error {
+	for _, raw := range [][]byte{b.OldKey, b.NewKey} {
+		if len(raw) == 0 || len(raw) > maxCAInitField {
+			return fmt.Errorf("%w: log_key_handover key size", ErrMalformedLeaf)
+		}
+		pub, err := ssh.ParsePublicKey(raw)
+		if err != nil {
+			return fmt.Errorf("%w: a log_key_handover key does not parse: %w", ErrMalformedLeaf, err)
+		}
+		if _, ok := pub.(*ssh.Certificate); ok {
+			return fmt.Errorf("%w: a log_key_handover key is a certificate", ErrMalformedLeaf)
+		}
+		if !bytes.Equal(pub.Marshal(), raw) {
+			return fmt.Errorf("%w: a log_key_handover key is not canonically encoded", ErrMalformedLeaf)
+		}
+	}
+	if bytes.Equal(b.OldKey, b.NewKey) {
+		return fmt.Errorf("%w: the old and the new log key of a log_key_handover are equal", ErrMalformedLeaf)
+	}
+	return nil
+}
+
+// Encode encodes the body: the bundle version (uint64), then the old and
+// the new key, each uint16-length-prefixed.
+func (b *LogKeyHandoverBody) Encode() ([]byte, error) {
+	if err := b.check(); err != nil {
+		return nil, err
+	}
+	var c cryptobyte.Builder
+	c.AddUint64(b.BundleVersion)
+	add16(&c, b.OldKey)
+	add16(&c, b.NewKey)
+	return c.Bytes()
+}
+
+// DecodeLogKeyHandoverBody decodes a log_key_handover body strictly. Every
+// error wraps ErrMalformedLeaf.
+func DecodeLogKeyHandoverBody(data []byte) (*LogKeyHandoverBody, error) {
+	s := cryptobyte.String(data)
+	var b LogKeyHandoverBody
+	if !s.ReadUint64(&b.BundleVersion) || !read16(&s, &b.OldKey, maxCAInitField) ||
+		!read16(&s, &b.NewKey, maxCAInitField) || !s.Empty() {
+		return nil, ErrMalformedLeaf
+	}
+	if err := b.check(); err != nil {
+		return nil, err
 	}
 	return &b, nil
 }

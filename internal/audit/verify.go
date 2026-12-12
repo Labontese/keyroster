@@ -1228,6 +1228,28 @@ func (s logKeysBySize) checkSeals(seals []string, n uint64, hashes [][]byte) err
 	return nil
 }
 
+// checkHandover checks the log_key_handover entry b at index (03-13b,
+// planner decision "The handover entry"): it must come right after the
+// bundle_install entry of the last change, at index-1, and name that
+// change's bundle version, the key in force before it and the key it
+// installs. Every refusal is log_key_handover_invalid. The entry is not
+// demanded after a change: every checkpoint after the change's seal is
+// already the new key's.
+func (s logKeysBySize) checkHandover(index uint64, b *tlog.LogKeyHandoverBody) error {
+	j := len(s) - 1
+	if j < 1 || s[j].size != index+1 {
+		return fmt.Errorf("log_key_handover_invalid: entry %d does not follow the bundle_install entry of a log-key change", index)
+	}
+	if b.BundleVersion != s[j].version {
+		return fmt.Errorf("log_key_handover_invalid: entry %d names trust bundle v%d, but the entry before it is the change of %s", index, b.BundleVersion, s.change(j))
+	}
+	if !bytes.Equal(b.OldKey, s[j-1].key.Marshal()) || !bytes.Equal(b.NewKey, s[j].key.Marshal()) {
+		return fmt.Errorf("log_key_handover_invalid: entry %d names the change from %s to %s, but %s, to %s", index,
+			fingerprint(b.OldKey), fingerprint(b.NewKey), s.change(j), ssh.FingerprintSHA256(s[j].key))
+	}
+	return nil
+}
+
 // claimed reads the checkpoint a note claims, without checking any
 // signature: note.Open with no verifier returns a well-formed note inside
 // its UnverifiedNoteError, and its text is parsed as OpenCheckpoint
@@ -1352,6 +1374,12 @@ func claimed(msg []byte) (tlog.Checkpoint, bool) {
 //     first covers its install entry, whose root is recomputed from those
 //     entries; seals come in ascending size and each seals a change below
 //     the final size, else log_key_change_unsealed (checkSeals)
+//   - a log_key_handover entry (03-13b) comes right after the
+//     bundle_install entry of a log-key change and names that bundle's
+//     version, the log key in force before it and the one it installs,
+//     else log_key_handover_invalid (checkHandover); it is not demanded
+//     after a change, and its line is the one Export writes for it
+//     (checkForgetFields)
 //   - with opts.Previous, that checkpoint is signed by the log key the size
 //     rule picks for its own size, and the log neither shrank nor rewrote
 //     the entries it covered
@@ -1708,6 +1736,16 @@ func Verify(r io.Reader, opts Options) (*Report, error) {
 			if err := trustState.addGeneration(body); err != nil {
 				return nil, fmt.Errorf("audit: entry %d (%s): %w", want, leaf.Kind, err)
 			}
+		case tlog.KindLogKeyHandover:
+			// The handover of a log-key change (03-13b): right after the
+			// change it names, never demanded.
+			body, err := tlog.DecodeLogKeyHandoverBody(leaf.Body)
+			if err != nil {
+				return nil, fmt.Errorf("audit: entry %d (%s): %w", want, leaf.Kind, err)
+			}
+			if err := logKeys.checkHandover(want, body); err != nil {
+				return nil, fmt.Errorf("audit: entry %d (%s): %w", want, leaf.Kind, err)
+			}
 		default:
 			// A kind this version has no check for is refused before it is
 			// hashed or counted, never skipped. From 03-01 until 03-03 the
@@ -1985,14 +2023,17 @@ func checkGrepFields(text []byte, leaf tlog.Leaf) error {
 // admin_fingerprints (rendered from the leaf's own evidence, whose
 // signatures verifyForget checks), and so is every host_issue line (03-09:
 // the host-setup runbook reads its serial, host name and key fingerprint
-// to revoke a host's certificates). Such a line, raw its leaf bytes, must
+// to revoke a host's certificates), every probe_issue and machine_issue
+// line, and every log_key_handover line (03-13b: its bundle version and
+// both keys' fingerprints). Such a line, raw its leaf bytes, must
 // be byte for byte the line Export writes for it (exportLeafLine): no field
 // changed, added, removed, repeated or re-encoded. On a line of any other
 // kind neither "approved_once" nor "host_gone" may occur, and checkLineKeys
 // refuses there every key only a host_forget line renders, after
 // unescaping.
 func checkForgetFields(text []byte, leaf tlog.Leaf, raw []byte) error {
-	if leaf.Kind != tlog.KindHostForget && leaf.Kind != tlog.KindHostIssue && leaf.Kind != tlog.KindProbeIssue && leaf.Kind != tlog.KindMachineIssue {
+	if leaf.Kind != tlog.KindHostForget && leaf.Kind != tlog.KindHostIssue && leaf.Kind != tlog.KindProbeIssue && leaf.Kind != tlog.KindMachineIssue &&
+		leaf.Kind != tlog.KindLogKeyHandover {
 		s := string(text)
 		if strings.Contains(s, `"approved_once":`) || strings.Contains(s, `"host_gone":`) {
 			return fmt.Errorf("its decoded approved_once or host_gone field is not one of a host_forget leaf (%s)", leaf.Kind)

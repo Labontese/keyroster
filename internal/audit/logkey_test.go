@@ -74,6 +74,25 @@ func (r *rotation) change(k ssh.Signer, custody string) {
 	r.last = d
 }
 
+// addHandover logs a log_key_handover entry naming trust bundle version and
+// the change from old to next (03-13b).
+func (f *fixture) addHandover(version uint64, old, next ssh.PublicKey) {
+	f.t.Helper()
+	raw, err := (&tlog.LogKeyHandoverBody{BundleVersion: version, OldKey: old.Marshal(), NewKey: next.Marshal()}).Encode()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.add(tlog.KindLogKeyHandover, raw)
+}
+
+// handover logs the handover entry of the last change: its bundle's
+// version, the key in force before it and the key it installs.
+func (r *rotation) handover() {
+	r.t.Helper()
+	j := len(r.keys) - 1
+	r.addHandover(mustBundle(r.t, r.last).Version, r.keys[j-1].PublicKey(), r.keys[j].PublicKey())
+}
+
 // nextBundle is the successor of d: the same entries, the next version and
 // d's hash as prev, then edit.
 func nextBundle(t testing.TB, d docs, edit func(*trust.Bundle)) *trust.Bundle {
@@ -644,6 +663,170 @@ func TestVerifyLogKeyRotation(t *testing.T) {
 			p := r.cpUnder(r.keys[1], size)
 			ok(t, r, full, p)
 			refused(t, r.fixture, r.exportUnder(r.keys[0], i+1), p, "log shrank")
+		}
+	})
+
+	// The handover entry (03-13b S6h, planner decision "The handover
+	// entry"): accepted only right after the bundle_install entry of the
+	// change it names, and not demanded (the changes above have none).
+	// handoverLog is a log whose last entry installs a change to logged
+	// generation 2 of log.
+	handoverLog := func(t *testing.T) *rotation {
+		r := rotationLog(t, true, 0)
+		k := newSigner(t, "ed25519")
+		r.add(tlog.KindCAGeneration, caGenBody(t, "log", 2, k.PublicKey()))
+		r.change(k, "agent")
+		return r
+	}
+	// invalid requires the export of r, signed by the key the size rule
+	// picks, to be refused log_key_handover_invalid naming entry at.
+	invalid := func(t *testing.T, r *rotation, at int, want ...string) {
+		t.Helper()
+		n := len(r.leaves)
+		refused(t, r.fixture, r.exportUnder(r.keyForSize(n), n), nil,
+			append([]string{fmt.Sprintf("audit: entry %d (log_key_handover): log_key_handover_invalid", at)}, want...)...)
+	}
+	t.Run("handover_after_change_verifies", func(t *testing.T) {
+		r := handoverLog(t)
+		i := r.installs[0]
+		r.handover()
+		ok(t, r, r.exportUnder(r.keys[1], i+2), nil) // ends at the handover
+		r.addIssue()
+		n := len(r.leaves)
+		rep := ok(t, r, r.exportUnder(r.keys[1], n), nil)
+		sameKey(t, rep.LogKey, r.keys[1])
+		if rep.Size != uint64(n) || rep.BundleVersion != 2 || rep.Counts[tlog.KindLogKeyHandover] != 1 || rep.Serials != 2 { //nolint:gosec // G115: test size
+			t.Fatalf("report %+v, want %d entries, bundle v2, one log_key_handover and both issuances checked", rep, n)
+		}
+		export := r.exportUnder(r.keys[1], n)
+		for size := 1; size <= n; size++ {
+			ok(t, r, export, r.cpUnder(r.keyForSize(size), size))
+		}
+		// A second change, with its own handover.
+		k3 := newSigner(t, "ed25519")
+		r.add(tlog.KindCAGeneration, caGenBody(t, "log", 3, k3.PublicKey()))
+		r.change(k3, "agent")
+		r.handover()
+		r.addRefusal()
+		rep = ok(t, r, r.exportUnder(k3, len(r.leaves)), nil)
+		if rep.BundleVersion != 3 || rep.Counts[tlog.KindLogKeyHandover] != 2 {
+			t.Fatalf("report %+v, want bundle v3 and two log_key_handover entries", rep)
+		}
+	})
+	t.Run("handover_misplaced_refused", func(t *testing.T) {
+		// As the first entry, before any bundle.
+		f := newBareFixture(t, "ed25519")
+		f.addHandover(2, f.logKey.PublicKey(), newSigner(t, "ed25519").PublicKey())
+		f.addBundle(f.signDocs(f.genesis(), f.policy(), f.root))
+		invalid(t, &rotation{fixture: f, keys: []ssh.Signer{f.logKey}}, 0)
+		// After a bundle_install that changes no log key.
+		r := rotationLog(t, true, 0)
+		d := r.signDocs(nextBundle(t, r.last, nil), r.policy(), r.root)
+		r.addBundle(d)
+		r.last = d
+		ok(t, r, r.exportUnder(r.keys[0], len(r.leaves)), nil)
+		at := len(r.leaves)
+		r.addHandover(2, r.keys[0].PublicKey(), newSigner(t, "ed25519").PublicKey())
+		invalid(t, r, at)
+		// Two entries after the change: after an issuance, and after the
+		// change's own handover.
+		r = handoverLog(t)
+		r.addIssue()
+		ok(t, r, r.exportUnder(r.keys[1], len(r.leaves)), nil)
+		at = len(r.leaves)
+		r.handover()
+		invalid(t, r, at)
+		r = handoverLog(t)
+		r.handover()
+		ok(t, r, r.exportUnder(r.keys[1], len(r.leaves)), nil)
+		at = len(r.leaves)
+		r.handover()
+		invalid(t, r, at)
+	})
+	t.Run("handover_wrong_version_refused", func(t *testing.T) {
+		for _, v := range []uint64{1, 3} {
+			r := handoverLog(t)
+			at := len(r.leaves)
+			r.addHandover(v, r.keys[0].PublicKey(), r.keys[1].PublicKey())
+			invalid(t, r, at, fmt.Sprintf("trust bundle v%d", v), "trust bundle v2")
+		}
+	})
+	t.Run("handover_after_two_changes", func(t *testing.T) {
+		// After a second change, the handover naming the first is refused.
+		r := handoverLog(t)
+		k3 := newSigner(t, "ed25519")
+		r.add(tlog.KindCAGeneration, caGenBody(t, "log", 3, k3.PublicKey()))
+		r.change(k3, "agent")
+		at := len(r.leaves)
+		r.addHandover(2, r.keys[0].PublicKey(), r.keys[1].PublicKey())
+		invalid(t, r, at, "trust bundle v2", "trust bundle v3")
+		// Two changes in adjacent entries: the handover after the second
+		// names it and verifies; one naming the first is refused.
+		for _, second := range []bool{true, false} {
+			r := rotationLog(t, true, 0)
+			k2, k3 := newSigner(t, "ed25519"), newSigner(t, "ed25519")
+			r.add(tlog.KindCAGeneration, caGenBody(t, "log", 2, k2.PublicKey()))
+			r.add(tlog.KindCAGeneration, caGenBody(t, "log", 3, k3.PublicKey()))
+			r.change(k2, "agent")
+			r.change(k3, "agent")
+			at := len(r.leaves)
+			if !second {
+				r.addHandover(2, r.keys[0].PublicKey(), k2.PublicKey())
+				invalid(t, r, at, "trust bundle v2", "trust bundle v3")
+				continue
+			}
+			r.handover()
+			r.addIssue()
+			if rep := ok(t, r, r.exportUnder(k3, len(r.leaves)), nil); rep.Counts[tlog.KindLogKeyHandover] != 1 {
+				t.Fatalf("report %+v, want one log_key_handover", rep)
+			}
+		}
+	})
+	t.Run("handover_does_not_replace_seal", func(t *testing.T) {
+		r := handoverLog(t)
+		r.handover()
+		r.addIssue()
+		n := len(r.leaves)
+		ok(t, r, r.exportUnder(r.keys[1], n), nil)
+		refused(t, r.fixture, r.exportWith(n, r.cpUnder(r.keys[1], n)), nil,
+			"log_key_change_unsealed", "trust bundle v2", fp(r.keys[0]))
+	})
+	t.Run("handover_wrong_keys_refused", func(t *testing.T) {
+		third := newSigner(t, "ed25519")
+		for name, keys := range map[string]func(r *rotation) [2]ssh.Signer{
+			"swapped":   func(r *rotation) [2]ssh.Signer { return [2]ssh.Signer{r.keys[1], r.keys[0]} },
+			"third_old": func(r *rotation) [2]ssh.Signer { return [2]ssh.Signer{third, r.keys[1]} },
+			"third_new": func(r *rotation) [2]ssh.Signer { return [2]ssh.Signer{r.keys[0], third} },
+		} {
+			t.Run(name, func(t *testing.T) {
+				r := handoverLog(t)
+				at := len(r.leaves)
+				k := keys(r)
+				r.addHandover(2, k[0].PublicKey(), k[1].PublicKey())
+				invalid(t, r, at, fp(k[0]), fp(k[1]))
+			})
+		}
+	})
+	t.Run("handover_line_fields_bound", func(t *testing.T) {
+		r := handoverLog(t)
+		at := len(r.leaves)
+		r.handover()
+		r.addIssue()
+		export := r.exportUnder(r.keys[1], len(r.leaves))
+		ok(t, r, export, nil)
+		other := fp(newSigner(t, "ed25519"))
+		for name, edit := range map[string][2]string{
+			"version": {`"handover_bundle_version":2`, `"handover_bundle_version":3`},
+			"old_key": {`"old_log_key_fingerprint":"` + fp(r.keys[0]) + `"`, `"old_log_key_fingerprint":"` + other + `"`},
+			"new_key": {`"new_log_key_fingerprint":"` + fp(r.keys[1]) + `"`, `"new_log_key_fingerprint":"` + other + `"`},
+			"added":   {`"handover_bundle_version":2,`, `"handover_bundle_version":2,"note":1,`},
+			"removed": {`"new_log_key_fingerprint":"` + fp(r.keys[1]) + `",`, ``},
+		} {
+			if strings.Count(export, edit[0]) != 1 {
+				t.Fatalf("%s: the export does not render %s once", name, edit[0])
+			}
+			refused(t, r.fixture, strings.Replace(export, edit[0], edit[1], 1), nil,
+				fmt.Sprintf("audit: line %d: ", at+1), "log_key_handover")
 		}
 	})
 }

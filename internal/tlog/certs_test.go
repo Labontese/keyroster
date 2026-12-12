@@ -259,6 +259,7 @@ func TestLeafCertificates(t *testing.T) {
 			KindIssue: true, KindLoginIssue: true, KindHostIssue: true, KindMachineIssue: true, KindProbeIssue: true, KindRevocationRecovery: true,
 			KindRefusal: false, KindRefusalSummary: false, KindClockRegression: false, KindCAInit: false, KindBundleInstall: false,
 			KindDirectoryInstall: false, KindRevoke: false, KindKRLPublish: false, KindCAGeneration: false, KindHostForget: false,
+			KindLogKeyHandover: false,
 		}
 		for i := range 256 {
 			k := Kind(i) //nolint:gosec // G115: i is below 256
