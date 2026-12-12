@@ -402,6 +402,61 @@ func TestPrepareLogGeneration(t *testing.T) {
 			t.Fatal("the checkpoint of the ca_generation entry is not signed by log generation 2 alone, the key in force")
 		}
 	})
+	t.Run("prepare_log_twice_records_generations_2_and_3", func(t *testing.T) {
+		// No install between the two: generation 1 stays the key in force.
+		e := newGenEnv(t)
+		g2 := e.mustPrepare(t, keystore.RoleLog)
+		g3 := e.mustPrepare(t, keystore.RoleLog)
+		if g2.Generation != 2 || g3.Generation != 3 {
+			t.Fatalf("two log prepares recorded generations %d and %d, want 2 and 3", g2.Generation, g3.Generation)
+		}
+		for _, g := range []signerdb.CAGeneration{g2, g3} {
+			if row := logGenRow(t, e, g.Generation); string(row.PublicKey) != string(g.PublicKey) {
+				t.Fatalf("the stored log generation %d is not the prepared key", g.Generation)
+			}
+		}
+		cp := latestCP(t, e)
+		if !opensUnder(cp, e.logKey()) || opensUnder(cp, pubOf(t, g2)) {
+			t.Fatal("the checkpoint of the second ca_generation entry is not signed by log generation 1 alone, the key in force")
+		}
+	})
+	// The distinctness refusals of TestPrepareGeneration's key_equal_* leaves,
+	// for role log, each with nothing written.
+	for _, tc := range []struct {
+		name string
+		key  func(e *genEnv) ssh.Signer
+		want error
+		text string
+	}{
+		{"prepare_log_key_equal_root_refused", func(e *genEnv) ssh.Signer { return e.fx.Root }, ErrBundleKeys, "root key"},
+		{"prepare_log_key_equal_admin_refused", func(e *genEnv) ssh.Signer { return e.fx.Admins[0] }, ErrBundleKeys, "admin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newGenEnv(t)
+			k := tc.key(e)
+			hold(e, k)
+			before := written(t, e)
+			_, err := e.prepare(keystore.RoleLog, fpOfSigner(k))
+			if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("PrepareGeneration(log) = %v, want %v naming the %s", err, tc.want, tc.text)
+			}
+			unchanged(t, e, before)
+		})
+	}
+	t.Run("prepare_log_key_equal_replaced_generation_refused", func(t *testing.T) {
+		// After a log-key change, generation 1 is a replaced log key that the
+		// backend still holds.
+		e := newGenEnv(t)
+		rotate(t, e)
+		before := written(t, e)
+		_, err := e.prepare(keystore.RoleLog, fpOfSigner(e.fx.Roles[keystore.RoleLog]))
+		if !errors.Is(err, ErrKeySelection) || !strings.Contains(err.Error(), "stored generation 1 of log") {
+			t.Fatalf("PrepareGeneration(log) with the replaced generation 1 key = %v, want ErrKeySelection naming stored generation 1 of log", err)
+		}
+		if after := written(t, e); after != before {
+			t.Fatalf("the refusal wrote: %s, was %s", after, before)
+		}
+	})
 	t.Run("prepare_log_custody_mismatch_refused", func(t *testing.T) {
 		e := newGenEnv(t)
 		other := newEd25519(t)

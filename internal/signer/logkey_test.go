@@ -2017,14 +2017,14 @@ func TestLogKeyRotationInstall(t *testing.T) {
 			t.Fatalf("Status reports the log key %s, want the new key %s", got, want)
 		}
 	})
-	t.Run("prepare_exported_still_refuses_log", func(t *testing.T) {
+	t.Run("retire_key_exported_still_refuses_log", func(t *testing.T) {
 		e := newGenEnv(t)
 		before := written(t, e)
 		if _, err := RetireKeys(ctx, e.db, e.be, keystore.RoleLog); !errors.Is(err, ErrRotationRole) {
 			t.Fatalf("RetireKeys(log) = %v, want rotation_role_not_supported", err)
 		}
 		if after := written(t, e); after != before {
-			t.Fatalf("the refused prepare or retire-key wrote: %s, was %s", after, before)
+			t.Fatalf("the refused retire-key wrote: %s, was %s", after, before)
 		}
 	})
 }
