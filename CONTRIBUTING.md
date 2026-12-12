@@ -143,6 +143,10 @@ above:
   `build-piv`);
 - the signer under its real systemd units (`systemd-sandbox`).
 
+## Architecture decisions
+
+The decisions that are costly to reverse are recorded in the [architecture decision records](docs/adr/README.md), which also say when to write a new one.
+
 ## Pull request flow
 
 1. Branch from the current `origin/main` (`git fetch origin && git switch -c
