@@ -38,6 +38,8 @@ Read the [CLI reference](docs/cli-reference.md) for the commands and flags of ev
 - [CA rotation](docs/runbooks/ca-rotation.md)
 - [Revoke certificates, keys and users](docs/runbooks/revoke.md)
 
+The decisions behind the design, with the alternatives that were rejected, are in the [architecture decision records](docs/adr/README.md).
+
 ## Bugs and feature requests
 
 Report a bug or ask for a feature in [GitHub Issues](https://github.com/Labontese/keyroster/issues). Use the issue forms, and remove secrets, private keys, host names and addresses from anything you paste. A security problem does not belong in an issue: see Security below.
