@@ -728,12 +728,15 @@ Run with no command, an unknown command or a usage error, it prints the command 
 
 Commands: `ca-init`, `ca-rotate`, `doctor`, `export-log`, `install-bundle`, `recover-revocations`, `serve`, `version`. The commands take no positional arguments.
 
+The commands `ca-init`, `ca-rotate`, `install-bundle`, `recover-revocations` and `serve` open the state directory and refuse one that the calling user does not own or whose mode is not 0700. Run them as the user that owns it, for example with `runuser -u keyroster-signer --`, as the runbooks do ([signer-install](runbooks/signer-install.md) shows the form). `doctor` and `export-log` open the database read-only. The synopses of `ca-init`, `ca-rotate` and `install-bundle` show the `runuser` prefix; the other synopses are shown without it.
+
 Backends named by the source: `agent`, `software`, `tpm`, and `piv` (only in a build with `-tags piv`).
 
 ### ca-init
 
 ```
-keyroster-signer ca-init --state-dir DIR --backend NAME [--key ROLE=SHA256:...]... [--backend-opt K=V]... [--out FILE]
+runuser -u keyroster-signer -- \
+  keyroster-signer ca-init --state-dir DIR --backend NAME [--key ROLE=SHA256:...]... [--backend-opt K=V]... [--out FILE]
 ```
 
 Selects or creates the user, host and machine CA keys, the ops key and the log key; writes `ca-pubkeys.json` for the root ceremony; prints each key's role, fingerprint, algorithm and custody. Refuses to overwrite an existing output file.
@@ -749,8 +752,10 @@ Selects or creates the user, host and machine CA keys, the ops key and the log k
 ### ca-rotate
 
 ```
-keyroster-signer ca-rotate prepare --state-dir DIR --role ROLE --out FILE [--key SHA256:...] [--backend-opt K=V]...
-keyroster-signer ca-rotate retire-key --state-dir DIR --role ROLE [--backend-opt K=V]...
+runuser -u keyroster-signer -- \
+  keyroster-signer ca-rotate prepare --state-dir DIR --role ROLE --out FILE [--key SHA256:...] [--backend-opt K=V]...
+runuser -u keyroster-signer -- \
+  keyroster-signer ca-rotate retire-key --state-dir DIR --role ROLE [--backend-opt K=V]...
 ```
 
 `prepare` records the next CA key generation of a role and writes the prepare file that a later root ceremony reads. It refuses an existing `--out`. `retire-key` removes the draining CA keys of a role after a CA switch, with the signer stopped, and prints one line per draining generation. It exits 0 only when no draining key of the role is held.
@@ -793,7 +798,8 @@ Exports the audit log as JSON lines, for `keyroster audit verify`. Reads `signer
 ### install-bundle
 
 ```
-keyroster-signer install-bundle --state-dir DIR --bundle FILE --policy FILE [--pin FP]... [--threshold N] [--previous FILE] [--backend-opt K=V]...
+runuser -u keyroster-signer -- \
+  keyroster-signer install-bundle --state-dir DIR --bundle FILE --policy FILE [--pin FP]... [--threshold N] [--previous FILE] [--backend-opt K=V]...
 ```
 
 Verifies a root-signed trust bundle and policy and installs them. Reads `FILE`, `FILE.sigs` for both documents. Prints the installed version, the roots, the CA, ops and log keys and the policy hash. When `--pin` is given without `--threshold`, the threshold is the number of pins.
