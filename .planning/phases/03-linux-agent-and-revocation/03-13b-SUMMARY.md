@@ -10,7 +10,7 @@ affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
   tasks: 7         # S1, S2, S4, S3, S6a, S6h and S6b of 10
-  commits: 10      # git rev-list --count 4baf21e..HEAD on the S6b branch with this record: S1, S2, S4, S3, S6a and S6h as merged, the toolchain pin (#138), S6b's RED, GREEN and record
+  commits: 11      # git rev-list --count 4baf21e..HEAD on the S6b branch with this record: S1, S2, S4, S3, S6a and S6h as merged, the toolchain pin (#138), S6b's RED, GREEN, record and its correction
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -1009,8 +1009,9 @@ logstate.go equal before and after each; each run is `-run TestLogKeyRotationIns
 6. The handover naming `b.Version + 1`: killed by `install_appends_seal_and_handover` ("the
    handover names v3 ..., want v2") and by `install_and_restart_signs_with_new_key` (audit
    verify: `log_key_handover_invalid`). The signer's restart in that leaf accepted the log:
-   the signer's walk does not decode the handover's body, audit verify does (as S6h made
-   it).
+   the signer's walk decodes the handover's body strictly, through tlog's leaf decoding
+   (`checkBody`, internal/tlog/leaf.go), but does not compare its version and keys with the
+   change before it; audit verify makes that comparison (as S6h made it).
 
 **UNVERIFIED.**
 - Only the software-style test backend installs a change: no TPM, PIV or agent backend, no
@@ -1018,16 +1019,23 @@ logstate.go equal before and after each; each run is `-run TestLogKeyRotationIns
 - That the new key's handover signature at install proves the key opens at the next start
   on every backend (PIN or touch policy, an agent that forgets keys): the tests' backend
   holds every key it opened.
-- A failed COMMIT after the handover was written: `install_is_one_transaction` fails before
-  COMMIT (the new key refuses to sign); a COMMIT that itself fails is not run, and that
-  `logTx`'s reload then leaves the one-shot writer broken (the plan accepts it) holds by
-  reading the code.
+- A failure later in the transaction: `install_is_one_transaction` injects the failure at
+  the signing of the handover's checkpoint; a failure after the signature check, or at
+  COMMIT, is not injected, and that `logTx`'s reload then leaves the one-shot writer broken
+  (the plan accepts it) holds by reading the code.
 - `keyroster-signer doctor` run as a command after a real rotation: no command test builds
   one before S5 opens prepare to the log role; `generationFacts` and doctor's log and trust
   checks are tested directly.
-- `openRotatedKey`'s custody mismatch (`ErrBundleKeys`) and `checkLogKeyChange`'s refusal of
-  a stored generation whose algorithm or custody differs from the bundle's: no test runs
-  them.
+- `openRotatedKey`'s custody mismatch (`ErrBundleKeys`): no test runs it. The algorithm
+  and custody branch of `checkLogKeyChange` at install (a stored log generation whose
+  algorithm or custody differs from the bundle's, `log_key_not_newer`) has no test of its
+  own error name; `alg_or_custody_differs_refused` in internal/signer/logkey_test.go tests
+  `checkStoredTrust`, not the install.
+- On a log with two rotations written by real installs, no test passes a `--previous` from
+  before the first change or the first seal: `two_rotations_ok`'s second install passes the
+  checkpoint line of an export taken after the first handover.
+- `install_previous_not_extended` has no leaf for a log-key change; the general check is
+  tested in internal/signer/drain_test.go.
 
 **Deviations.**
 1. The two log rows of `TestInstallStillRefusesKeyChange` (internal/signer/logkey_test.go),

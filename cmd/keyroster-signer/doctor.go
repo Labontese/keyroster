@@ -268,8 +268,9 @@ func drainingHeld(ctx context.Context, db *signerdb.DB, stateDir string, overrid
 // generationFacts are the stored CA key generations with the state of the
 // installed bundle's entry for the same key (03-12): active for the ops or
 // log key the bundle names, replaced for an ops or log generation below the
-// one the bundle names, which a key change put out of force (03-13b), and
-// prepared when the bundle names no such entry.
+// one the bundle names (03-13b): one a key change put out of force, or one
+// prepared and never installed, which a later install skipped; and prepared
+// when the bundle names no such entry.
 func generationFacts(gens []signerdb.CAGeneration, b *trust.Bundle) []doctor.GenerationFact {
 	out := make([]doctor.GenerationFact, 0, len(gens))
 	// inForce is the generation of the ops and of the log key b names.
