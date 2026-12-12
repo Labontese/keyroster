@@ -443,6 +443,16 @@ changes nothing that a host or a client trusts: the bundle in force still
 names the old key, and the ceremony and the rest of the rotation are in
 `docs/runbooks/ca-rotation.md`.
 
+`--role log` prepares the next generation of the log key in the same way,
+with the same flags and checks: the new key must have the custody of log
+generation 1, and the output line reads `role log generation <N> ...`.
+That is as far as a log-key rotation goes today: the root ceremony step
+that reads a log prepare file, and the log-key procedure in
+docs/runbooks/ca-rotation.md, arrive with later parts of 03-13b. Until
+then a prepared log generation is installed by nothing and cannot be
+removed (03-13d), and with the piv backend it holds one of the shared
+generation slots.
+
 The refusals, by name, and what to do:
 
 - `rotation_role_not_supported`: prepare takes the roles user, host,
@@ -457,7 +467,9 @@ The refusals, by name, and what to do:
   role's first generation records; a rotation never changes custody.
 - `rotation_key_revoked`: the KRL already revokes the new key by key, so
   every certificate it signed would be refused once it is active; nothing
-  was recorded. Prepare another key.
+  was recorded. Prepare another key. A log key signs no certificate, but
+  prepare refuses such a key for role log all the same: the check is by
+  key, whatever the role.
 - a key equal to a stored generation of any role, to a root of any bundle
   the log records (a rotated-out root included), to a key of the
   installed bundle or to an admin of the installed policy: select another

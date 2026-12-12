@@ -10,7 +10,7 @@ affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
   tasks: 8         # S1, S2, S4, S3, S6a, S6h, S6b and S5 of 10
-  commits: 12      # git rev-list --count 4baf21e..HEAD on the S5 branch with this record: S1, S2, S4, S3, S6a, S6h and S6b as merged, the toolchain pin (#138), the docs change (#142), S5's RED, GREEN and this record
+  commits: 14      # git rev-list --count 4baf21e..HEAD on the S5 branch with this record: S1, S2, S4, S3, S6a, S6h and S6b as merged, the toolchain pin (#138), the docs change (#142), S5's RED, GREEN, record, further tests and this record's update
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -961,7 +961,9 @@ installs.
   - Also `doctor_after_rotation_reports_log_ok` (`LogKeyInForce`, `CheckLog`, `LogDrain` and
     `CheckTrust` with the old key gone), `start_new_key_unopenable_refused`
     (`bundle_key_unavailable` naming generation 2, only generation 2 opened, nothing
-    written), `status_reports_log_key_in_force` and `prepare_exported_still_refuses_log`.
+    written), `status_reports_log_key_in_force` and `prepare_exported_still_refuses_log`
+    (renamed `retire_key_exported_still_refuses_log` in S5, which removed its prepare
+    half).
 - TestDoctorReplacedLogGeneration/`doctor_replaced_log_generation_not_prepared` (new,
   cmd/keyroster-signer/doctor_test.go): `generationFacts` with log generations 1, 2 and 3
   and a bundle naming 2 lists them as replaced, active and prepared.
@@ -1081,7 +1083,8 @@ windows and darwin: 0 issues each.
 
 Base: `b8a6e98137d0c98e6448d04fe588264d12c1c2b6` (origin/main, PR #143, which holds S1, S2,
 S4, S3, S6a, S6h and S6b, and the docs change of PR #142). Branch `p03/13b-s5-prepare-log`.
-Commits: RED 288511d, GREEN 1edb761, then this record.
+Commits: RED 288511d, GREEN 1edb761, the record 70ae55f, then the further tests 4431f01
+and this record's update.
 
 **What changed.**
 - **Prepare** (internal/signer/rotate.go). The exported `PrepareGeneration`, which the
@@ -1101,7 +1104,13 @@ Commits: RED 288511d, GREEN 1edb761, then this record.
   prepare file are the ones a CA role gets (`role log generation <N> ...`).
 - **The runbook**: the `rotation_role_not_supported` line of docs/runbooks/signer-install.md
   says what prepare and retire-key take, and its pin in TestSignerInstallSwitchFences
-  (cmd/keyroster/runbook_test.go) changed with it, in the GREEN commit.
+  (cmd/keyroster/runbook_test.go) changed with it, in the GREEN commit. In the record's
+  update the prepare section also says what holds for `--role log` today (the ceremony step
+  and the log-key procedure arrive with later parts of 03-13b; until then a prepared log
+  generation is installed by nothing, cannot be removed, and on piv holds a shared
+  generation slot), and the `rotation_key_revoked` line says prepare refuses such a key for
+  role log too, the check being by key; both sentences are pinned in
+  TestSignerInstallSwitchFences.
 - docs/cli-reference.md: the `ca-rotate` text and the prepare `--role` row follow the help.
 
 **Tests.**
@@ -1113,6 +1122,14 @@ Commits: RED 288511d, GREEN 1edb761, then this record.
   - `prepare_log_after_rotation_records_generation_3`: after a log rotation installed
     (S6b's `rotate` helper) and log generation 1 removed from the backend, prepare records
     generation 3; its checkpoint opens under generation 2 and not under generation 1.
+  - `prepare_log_twice_records_generations_2_and_3` (4431f01): two prepares with no install
+    between record generations 2 and 3, both rows stored, the second entry's checkpoint
+    opening under generation 1, the key in force, and not under generation 2.
+  - `prepare_log_key_equal_root_refused`, `prepare_log_key_equal_admin_refused` and
+    `prepare_log_key_equal_replaced_generation_refused` (4431f01): `--key` naming the root,
+    an admin, or, after an installed log-key change, the replaced log generation 1, refused
+    as TestPrepareGeneration's `key_equal_*` leaves assert (`ErrBundleKeys` naming the root
+    key or the admin; `ErrKeySelection` naming stored generation 1 of log), nothing written.
   - `prepare_log_custody_mismatch_refused` (the `--key` path, a key of custody agent against
     generation 1's software) and `prepare_log_revoked_key_refused` (a key revoked by key
     through the running signer, as TestEmergencyPrepare does for user), each naming log and
@@ -1131,7 +1148,8 @@ Commits: RED 288511d, GREEN 1edb761, then this record.
   doctor exits 0, the signer starts, audit verify of export-log's export passes and counts
   one `ca_generation`; the help of `prepare` names the log role.
 - Two earlier leaves pinned prepare's refusal of the log role, and each lost only that
-  assertion in the RED commit (deviation 1).
+  assertion in the RED commit (deviation 1); 4431f01 renamed the second, which now tests
+  only RetireKeys, `retire_key_exported_still_refuses_log`, and corrected its failure text.
 
 **RED** (288511d, run on b8a6e98's code). Failing on assertions, none on a build: every
 leaf of TestPrepareLogGeneration but `retire_key_ops_refused` (prepare of log refused
@@ -1156,13 +1174,28 @@ TestRetireKey):
    `prepare_ops_still_refused` and `TestPrepareGeneration/role_ops_refused`.
 3. `RetireKeys` on `checkGenerationRole`: killed by `retire_key_log_refused` (the refusal is
    then `no_draining_entry`) and `TestRetireKey/unsupported_role_refused`.
+4. (on 4431f01's tests, the same way) The distinctness check skipped for role log only
+   (`&& role != keystore.RoleLog` on `checkGenerationDistinct`'s refusal): killed by
+   `prepare_log_key_equal_root_refused` and `prepare_log_key_equal_admin_refused` (prepare
+   succeeds) and `prepare_log_key_equal_replaced_generation_refused` (the refusal is then the
+   database's unique constraint on the key, not `ErrKeySelection`).
 
 **UNVERIFIED.**
-- The piv backend creating a log generation, on a card or on the fake card of a
-  `piv,pivfake` build: the slot rule is tested with the test backend `slotCard`.
+- `PrepareGeneration` driving the piv backend for role log, on a card or on the fake card:
+  internal/signer's slot leaf uses the test backend `slotCard`. The piv backend's own
+  allocation for log does run on the fake card, in a `piv,pivfake` build
+  (internal/keystore/piv/piv_test.go, TestPIVGenerationAllocator/
+  `ops_and_log_allocate_from_the_same_pool`: log generation 2 takes the slot after those
+  recorded).
 - The software and tpm backends creating a log generation from the command: the command
   test uses the agent backend with `--key`; internal/signer's tests use the provisioning
   test backend.
+- No command-level test of `ca-rotate prepare --role ops`, of `ca-rotate retire-key --role
+  log` or `--role ops`, or of an existing `--out` with `--role log`; those refusals are
+  tested in internal/signer only, and the `--out` check is the one a CA role gets.
+- `prepare_log_custody_mismatch_refused` cannot tell which generation 1 is compared: every
+  fixture custody is software, so a check against another role's generation 1 would refuse
+  the same way.
 - A root ceremony and an install of a log key prepared by the command: the ceremony flag is
   S7's and the run end to end S8's.
 
@@ -1171,13 +1204,15 @@ TestRetireKey):
    prepare refuses the log role: TestPrepareGeneration/`role_log_refused` (the role list of
    its loop drops log; `role_ops_refused` and `role_unknown_refused` stay), and
    TestLogKeyRotationInstall/`prepare_exported_still_refuses_log`
-   (internal/signer/logkey_test.go, outside the task's file list), which keeps its
-   retire-key refusal and its nothing-written check under its old name.
+   (internal/signer/logkey_test.go, outside the task's file list), which kept its
+   retire-key refusal and its nothing-written check and was renamed in 4431f01
+   (`retire_key_exported_still_refuses_log`).
 2. `prepare_log_piv_takes_next_free_slot` uses a test backend, not the fake card: that card
-   builds only with the tags `piv,pivfake` and cgo, in cmd/keyroster-signer/rotate_piv_test.go
-   (outside the task's file list), and the piv CI job runs only TestSignerRestartMixedBundle's
-   piv leg there.
+   builds only with the tags `piv,pivfake` and cgo, which internal/signer's tests do not
+   use; in cmd/keyroster-signer only rotate_piv_test.go (outside the task's file list) is
+   built that way, and the piv CI job runs only TestSignerRestartMixedBundle's piv leg
+   there.
 
 Changed lines (committed, against `b8a6e98`, before this record): 7 files, 281 insertions,
-29 deletions; of them code 36 and 23, tests 242 and 5, the runbook 3 and 1. go.mod and
-go.sum are unchanged.
+29 deletions; of them code 36 and 23, tests 242 and 5, the runbook 3 and 1. 4431f01 adds
+tests 57 and 2. go.mod and go.sum are unchanged.

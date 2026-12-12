@@ -833,6 +833,8 @@ func TestSignerInstallSwitchFences(t *testing.T) {
 		"deleted from the token", "a fresh export", "lost switch bundle", "does not hold the old key",
 		"is a prefix of the newest saved export", "prepare takes the roles user, host, machine and log, and the ops key rotates in 03-13c",
 		"removing an earlier log key is 03-13d's", "those cases are 03-13d's",
+		"a prepared log generation is installed by nothing and cannot be removed (03-13d), and with the piv backend it holds one of the shared generation slots",
+		"prepare refuses such a key for role log all the same",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("signer-install.md lacks %q", want)
