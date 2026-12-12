@@ -445,7 +445,9 @@ names the old key, and the ceremony and the rest of the rotation are in
 
 The refusals, by name, and what to do:
 
-- `rotation_role_not_supported`: the log key rotates in 03-13b and the ops key in 03-13c.
+- `rotation_role_not_supported`: prepare takes the roles user, host,
+  machine and log, and the ops key rotates in 03-13c; retire-key takes the
+  roles user, host and machine, and removing an earlier log key is 03-13d's.
 - `rotation_not_supported_on_backend`: the stored backend name is not one
   that rotates (agent, software, tpm and piv rotate).
 - `piv_no_free_slot`: every generation slot from 0x87 to 0x95 is recorded
