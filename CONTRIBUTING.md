@@ -110,6 +110,39 @@ can merge. Renaming a job or changing a matrix blocks every merge until
 the ruleset is updated, so job names change only together with
 `.github/rulesets/main-integrity.json`.
 
+## Tests
+
+A pull request that adds or changes behaviour adds or changes automated
+tests in the same pull request. A bug fix comes with a test that covers the
+bug. A change that only moves or renames code needs no new test, but the
+existing tests must still pass.
+
+Run the standard test suite from the repository root before you push:
+
+```
+go test ./...
+```
+
+CI runs it as `go test -race -count=1 -timeout 15m ./...` with
+`CGO_ENABLED=1` (the `build-test` check), so run that form when a change
+touches concurrency. Tests that need an optional tool, such as `swtpm`,
+are skipped when it is missing; the matching CI check runs them.
+
+CI adds checks that you do not need to run locally, all listed in the table
+above:
+
+- the tests of seven package trees on Windows and on macOS (`cli-windows`
+  and `cli-macos`);
+- every native fuzz target for 30 seconds (`fuzz`);
+- the end-to-end suite against OpenSSH 9.5p1 and 10.5p1, with the probe,
+  rotation and key-rotation suites (`e2e`, `e2e-probe`, `e2e-rotation` and
+  `e2e-keyrotation`);
+- the agent against each supported distribution's own OpenSSH server
+  (`e2e-distro`);
+- the PKCS#11, TPM and YubiKey PIV backends (`e2e-pkcs11`, `e2e-tpm` and
+  `build-piv`);
+- the signer under its real systemd units (`systemd-sandbox`).
+
 ## Pull request flow
 
 1. Branch from the current `origin/main` (`git fetch origin && git switch -c
