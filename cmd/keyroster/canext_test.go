@@ -63,6 +63,19 @@ func TestParseCANextFile(t *testing.T) {
 	}
 }
 
+// TestCANextParserStaysCAOnly (03-13b): the parser of --ca-next and
+// --ca-emergency still takes the CA roles only; a log prepare file is
+// --log-rotate's, and refused here by the parser itself.
+func TestCANextParserStaysCAOnly(t *testing.T) {
+	t.Run("log_file_refused", func(t *testing.T) {
+		data := strings.Replace(pinnedPrepareFile, `"role":"user"`, `"role":"log"`, 1)
+		const want = `the prepare file names role "log", not one of user, host and machine`
+		if e, err := parseCANextFile([]byte(data)); err == nil || err.Error() != want {
+			t.Fatalf("parseCANextFile(a log prepare file) = %+v, %v; want the refusal %q", e, err, want)
+		}
+	})
+}
+
 // TestReadCANextFile (03-12b): the reader takes a regular file within the
 // size bound.
 func TestReadCANextFile(t *testing.T) {
