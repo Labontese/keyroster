@@ -5,12 +5,12 @@ subsystem: trust
 tags: [log-key-rotation, chain-rule, key-rotation, signer, audit]
 status: in-progress
 requires: [03-13]
-provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint)]
+provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint), install-bundle's log-key change (checkLogKeyChange, openRotatedKey, appendHandoverLocked; log_key_not_newer and rotated_key_unavailable at install), prepareGeneration's checkGenerationRole taking role log, doctor's replaced state]
 affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
-  tasks: 6         # S1, S2, S4, S3, S6a and S6h of 10
-  commits: 13      # git rev-list --count 4baf21e..HEAD on the S6h branch with this record: S1, S2, S4, S3 and S6a as merged, the toolchain pin (#138), S6h's RED, GREEN and first record, the second round's RED, GREEN and record, and the final runs' record
+  tasks: 7         # S1, S2, S4, S3, S6a, S6h and S6b of 10
+  commits: 10      # git rev-list --count 4baf21e..HEAD on the S6b branch with this record: S1, S2, S4, S3, S6a and S6h as merged, the toolchain pin (#138), S6b's RED, GREEN and record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -760,7 +760,8 @@ S6b's install will, right after the bundle_install entry of a change.
   (`rebuildLogFromWith`, `CheckTrust`) have no default that refuses a kind, the host, probe
   and machine indexes and `revokedEntriesOf` ignore kind 17, and cmd/keyroster builds its
   `--json` counts from `Report.Counts`; so a walk reads the entry as an entry that writes no
-  row (by reading the code; no signer test logs the entry, see UNVERIFIED).
+  row (by reading the code; since S6b, signer tests run the start, install, prepare and
+  doctor walks and export-log on a log holding the entry, see UNVERIFIED).
 
 **Tests.**
 - TestLogKeyHandoverBody (new, internal/tlog/leaf_test.go): round trip, the layout, a
@@ -831,9 +832,14 @@ leaf.go equal before and after each; none survived; each kill is an assertion):
    exact-line kinds): `handover_line_fields_bound`.
 
 **UNVERIFIED.**
-- No signer writes the entry (S6b), so every log holding it is built by the tests. A signer
-  start, doctor, export-log and revoke recover on a log holding the entry: no signer test
-  logs one; that they read it as an entry that writes no row holds by reading the code.
+- revoke recover on a log holding the entry: no test runs it; that it reads the entry as an
+  entry that writes no row holds by reading the code. (When S6h merged, no signer wrote the
+  entry and the signer start, doctor and export-log were listed here too. S6b's
+  TestLogKeyRotationInstall now runs them on logs its install writes: the start
+  (`install_and_restart_signs_with_new_key`, `start_right_after_install_before_any_append`),
+  doctor's `CheckLog`, `LogDrain` and `CheckTrust` (`doctor_after_rotation_reports_log_ok`),
+  export-log (the exports those leaves verify), and the install and prepare walks
+  (`two_rotations_ok`).)
 - A verifier from before S6h refuses an export holding the entry when it decodes the leaf,
   not at its kind switch: at 296f420, `Verify` calls `tlog.DecodeLeaf`, whose body check
   has no case for kind 17 and refuses it, so the refusal reads "audit: entry N: tlog:
@@ -872,5 +878,193 @@ TestFormatRegistry and TestLeafCertificates in internal/tlog and TestVerifyLogKe
 internal/audit passed with -race; FuzzDecodeLeaf (425 corpus inputs) and FuzzVerifyExport
 (534) ran 60 seconds each without a failure and left no file under internal/tlog/testdata or
 internal/audit/testdata; the full `go test -race -count=1 -timeout 15m ./...` passed in 36
+packages, with 9 packages without tests and none failing. golangci-lint for GOOS linux,
+windows and darwin: 0 issues each.
+
+## S6b: install-bundle writes a log-key change sealed by the old key and taken over by the new one
+
+Base: `feebea2ef08afff45fe0970b563998f14a9c8814` (origin/main, PR #141, which holds S1, S2,
+S4, S3, S6a and S6h). Branch `p03/13b-s6b-install-log-key`. Commits: RED a4d97b4, GREEN
+3270642, then this record.
+
+**What changed.** Before S6b install-bundle refused every change of the log or ops key
+(`checkOnlineKeysUnchanged`). Now a successor naming a newer prepared log generation
+installs.
+- **The checks before the transaction** (`InstallBundleWithPrevious`,
+  internal/signer/drain.go; `checkLogKeyChange` and `openRotatedKey`, trust.go). The old key
+  in force must open (`bundle_key_unavailable`, as before). The key the bundle names must be
+  a stored log generation with the bundle's algorithm and custody, above the generation in
+  force (`log_key_not_newer`, an `ErrBundleInstall`, naming both generations and the key);
+  this check runs before `checkBundleKeys`, whose "no stored generation" would otherwise
+  answer first. The new key must open through `keystore.KeyFor` at its stored generation
+  (`rotated_key_unavailable`, wrapping the backend's error; a key that opens with another
+  custody than its row stays the `ErrBundleKeys` mismatch). The install needs `--previous`
+  (`install_previous_required`, its text naming the log-key change and both generations);
+  the walk verifies it under the key the size rule picks for its size
+  (`install_previous_invalid`) and requires the log to extend it
+  (`install_previous_not_extended`), as S6a made it. The origin the bundle names must be
+  the new key's, taken from the bundle, not from the opened key. Each refusal writes
+  nothing.
+- **One transaction** (one `logTx`). It writes the bundle row, then the bundle_install entry
+  at index i, appended by `appendLocked` with the old key (its checkpoint of size i+1 is the
+  seal, stored as every checkpoint is and written by export-log), then the
+  `log_key_handover` entry at i+1 naming the bundle's version, the old key and the new key,
+  appended by the new helper `appendHandoverLocked` (logstate.go). That helper has the new
+  key sign the checkpoint of size i+2 under the new key's origin and verifies it under the
+  bundle's log key, with its size and root, before the row is written; a failure to sign or
+  to verify is `rotated_key_unavailable` and rolls the transaction back. `appendLocked` and
+  every other caller keep signing with the writer's one key; both go through
+  `appendSignedLocked`, the former body of `appendLocked` with the signing passed in. The
+  writer's own key and verifier are not swapped, so a failed transaction reloads the log
+  under the old key, which still holds for the rolled-back database.
+- **Ops** stays refused: `checkOnlineKeysUnchanged` now checks the ops key, and the log key
+  only before the genesis install (generation 1), with the same refusal text.
+- **Prepare** (rotate.go). The internal `prepareGeneration` checks its role with the new
+  `checkGenerationRole`, which also takes log; the exported `PrepareGeneration` and
+  `RetireKeys` keep `checkRotationRole`, so the command still refuses log until S5.
+- **Doctor** (`generationFacts`, cmd/keyroster-signer/doctor.go) lists an ops or log
+  generation below the one the bundle in force names as `replaced`, no longer as
+  `prepared`. The doc comment of `doctor.GenerationFact` (internal/doctor/doctor.go, outside
+  the task's file list, three lines) names the new state.
+- install-bundle's `--previous` help names the log-key change.
+
+**Tests.**
+- TestLogKeyRotationInstall (new, internal/signer/logkey_test.go). Its log generations are
+  prepared through the internal `prepareGeneration` (helper `prepareLog`), as S5's command
+  will.
+  - Accepted: `install_and_restart_signs_with_new_key` (with the old key gone the restart
+    signs with the new key; the export carries the stored seal, audit verify passes, names
+    the new key as the final checkpoint's signer and counts one `log_key_handover`);
+    `start_right_after_install_before_any_append` (the same, with the export taken before
+    any append: not ending at the change); `install_with_previous_before_change_ok`;
+    `two_rotations_ok` (the second install's `--previous` is the checkpoint line of an
+    export carrying the first seal; the final export carries both seals in order);
+    `log_rotation_beside_ca_switch_ok` (a user CA switch and a log-key change in one
+    successor built by `trust.BuildSuccessor`, one `--previous`);
+    `install_appends_seal_and_handover` (exactly two leaves; the seal opens under the old
+    key alone and is the one export-log writes; the handover names the version and both
+    keys; its checkpoint, the latest, opens under the new key alone; the install opens the
+    log key only at generations 1 and 2, by generation).
+  - Refused, each with nothing written (leaves, checkpoints, bundles, generations, created
+    and held keys) and a start on the old bundle with the old log key:
+    `old_key_unavailable_refused`, `new_key_not_a_stored_generation_refused`,
+    `new_key_earlier_generation_refused` (generation 3 installed, skipping the prepared 2;
+    back to 2 and back to 1), `new_key_unopenable_refused`,
+    `new_key_signature_fails_refused` (`signs_with_another_key`: refused by the note
+    signer's own check of each signature; `reports_another_key_after_open`: a key that
+    reports the pinned public key until the backend has handed it over and another one
+    after, so the note signer's check passes and only the check under the bundle's key
+    refuses), `previous_missing_refused`, `previous_under_wrong_key_refused` and
+    `install_is_one_transaction` (a new key that refuses to sign the handover's checkpoint,
+    after the bundle row, the bundle_install entry and its seal were written in the
+    transaction).
+  - Also `doctor_after_rotation_reports_log_ok` (`LogKeyInForce`, `CheckLog`, `LogDrain` and
+    `CheckTrust` with the old key gone), `start_new_key_unopenable_refused`
+    (`bundle_key_unavailable` naming generation 2, only generation 2 opened, nothing
+    written), `status_reports_log_key_in_force` and `prepare_exported_still_refuses_log`.
+- TestDoctorReplacedLogGeneration/`doctor_replaced_log_generation_not_prepared` (new,
+  cmd/keyroster-signer/doctor_test.go): `generationFacts` with log generations 1, 2 and 3
+  and a bundle naming 2 lists them as replaced, active and prepared.
+- S6a's TestLogKeyRotationRead and TestLogWalkRules and S6h's tests pass unchanged; S6a's
+  change helper keeps its filler entry.
+
+**RED** (a4d97b4, run on feebea2's code). Every leaf of TestLogKeyRotationInstall but
+`prepare_exported_still_refuses_log` failed on an assertion, none on a build. All but one
+failed in `prepareLog`, whose internal `prepareGeneration` refused the log role
+(`rotation_role_not_supported`); `new_key_not_a_stored_generation_refused` failed on its
+own assertion (the install refused `ErrBundleKeys`, "no stored generation", not
+`log_key_not_newer`). `doctor_replaced_log_generation_not_prepared` failed on its assertion
+(generation 1 listed as prepared). `prepare_exported_still_refuses_log` passed before the
+change, as it tests behaviour that stays.
+
+**GREEN** (3270642, no test changed): every leaf of TestLogKeyRotationInstall (both cases
+of `new_key_signature_fails_refused`) and `doctor_replaced_log_generation_not_prepared`
+pass; `go test -race -count=1` of internal/signer, cmd/keyroster-signer, internal/doctor,
+internal/audit and internal/tlog passes, so every earlier test of those packages passes
+unchanged apart from the two rows of deviation 1.
+
+**Mutants** (the plan's six, on 3270642, never committed; the sha256 of drain.go and
+logstate.go equal before and after each; each run is `-run TestLogKeyRotationInstall`):
+1. The handover in a second `logTx` after COMMIT: killed by `install_is_one_transaction`
+   (the refused install wrote 4 leaves, 2 bundles, was 3 and 1), and by both cases of
+   `new_key_signature_fails_refused`.
+2. No handover: killed by `install_appends_seal_and_handover` (4 leaves, want 5) and by
+   `install_and_restart_signs_with_new_key` (the restart refuses `log_ends_at_seal`), with
+   nine other leaves.
+3. The handover signed by the old key. The signer holds no old key apart from its note
+   signer, so the mutant sends the handover through `appendLocked` (the old key, the old
+   origin, no check): killed by `install_appends_seal_and_handover` ("the handover's
+   checkpoint is not the latest, signed by the new key alone") and by
+   `install_and_restart_signs_with_new_key` (the restart: "checkpoint not signed by the log
+   key"). The narrower form, only the handover's checkpoint signed by the writer's note
+   signer inside `appendHandoverLocked`, is killed too: the note signer refuses the new
+   origin, so every accepted install fails `rotated_key_unavailable`.
+4. The bundle_install entry signed by the new key (through `appendHandoverLocked` when the
+   key changes): killed by `install_appends_seal_and_handover` ("the bundle_install entry's
+   checkpoint is not the old key's alone") and by `install_and_restart_signs_with_new_key`
+   (audit verify: `log_key_change_unsealed`).
+5. The handover's checkpoint not verified under the bundle's key (`if false && (...)`):
+   killed by `new_key_signature_fails_refused/reports_another_key_after_open` (install =
+   nil, want `rotated_key_unavailable`), and by nothing else, as deviation 4 says.
+6. The handover naming `b.Version + 1`: killed by `install_appends_seal_and_handover` ("the
+   handover names v3 ..., want v2") and by `install_and_restart_signs_with_new_key` (audit
+   verify: `log_key_handover_invalid`). The signer's restart in that leaf accepted the log:
+   the signer's walk does not decode the handover's body, audit verify does (as S6h made
+   it).
+
+**UNVERIFIED.**
+- Only the software-style test backend installs a change: no TPM, PIV or agent backend, no
+  real card or HSM (the plan's list).
+- That the new key's handover signature at install proves the key opens at the next start
+  on every backend (PIN or touch policy, an agent that forgets keys): the tests' backend
+  holds every key it opened.
+- A failed COMMIT after the handover was written: `install_is_one_transaction` fails before
+  COMMIT (the new key refuses to sign); a COMMIT that itself fails is not run, and that
+  `logTx`'s reload then leaves the one-shot writer broken (the plan accepts it) holds by
+  reading the code.
+- `keyroster-signer doctor` run as a command after a real rotation: no command test builds
+  one before S5 opens prepare to the log role; `generationFacts` and doctor's log and trust
+  checks are tested directly.
+- `openRotatedKey`'s custody mismatch (`ErrBundleKeys`) and `checkLogKeyChange`'s refusal of
+  a stored generation whose algorithm or custody differs from the bundle's: no test runs
+  them.
+
+**Deviations.**
+1. The two log rows of `TestInstallStillRefusesKeyChange` (internal/signer/logkey_test.go),
+   `log_key_change_refused` and `log_key_change_with_previous_refused`, are removed in the
+   RED commit; its two ops rows stay byte for byte and its doc comment speaks of ops only.
+   They required every log-key change to be refused (`ErrBundleKeys`, "log key from
+   generation 1 to generation 2"), the behaviour S6b replaces: without `--previous` the
+   install is now refused `install_previous_required`, and with a valid `--previous` it
+   installs. TestLogKeyRotationInstall covers both: `previous_missing_refused`, and the
+   accepted installs (`install_and_restart_signs_with_new_key` and the others).
+2. `doctor_replaced_log_generation_not_prepared` is in cmd/keyroster-signer/doctor_test.go
+   (TestDoctorReplacedLogGeneration), not in TestLogKeyRotationInstall: `generationFacts`
+   is in package main.
+3. internal/doctor/doctor.go is outside the task's file list: only the doc comment of
+   `GenerationFact` changed, to name the `replaced` state.
+4. `new_key_signature_fails_refused` has two cases. In `signs_with_another_key` the note
+   signer of internal/tlog already refuses a signature that does not verify under the key
+   the signer reports, so the check under the bundle's key is not what refuses it;
+   `reports_another_key_after_open` is the case only that check refuses, and it is the one
+   that kills mutant 5.
+5. Mutant 1 (the handover in a second transaction) is two lines, not one: the handover
+   leaves the install's transaction and a second `logTx` runs it after COMMIT.
+6. Mutant 3 is run in two forms (see Mutants): the writer keeps no old key of its own
+   beside its note signer, so "signed by the old key" is the handover appended as
+   `appendLocked` appends every other entry, and, narrower, its checkpoint signed by that
+   note signer.
+
+Changed lines (committed, against `feebea2`, before this record): 9 files, 775
+insertions, 23 deletions; of them the two test files 554 and 5, the code 221 and 18.
+go.mod and go.sum are unchanged.
+
+**Final runs** (on 3270642's code, each alone). The plan's verify command: vet, gofmt and
+the four named internal/signer tests passed, and so did the checkpoint grep gate; its full
+`go test -race ./...` failed once in cmd/keyroster-signer,
+`TestSignerRestartMixedBundle/tpm`, where doctor after retire-key reported
+`clock_regression` (the wall clock 2 s behind the serial high-water mark), the known flake
+class of deferred-items.md; that test changes no log key. It passed 5 runs of 5 alone
+under `-race`. The separate `go test -race -count=1 -timeout 15m ./...` then passed in 36
 packages, with 9 packages without tests and none failing. golangci-lint for GOOS linux,
 windows and darwin: 0 issues each.
