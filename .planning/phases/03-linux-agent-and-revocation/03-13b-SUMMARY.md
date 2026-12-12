@@ -5,12 +5,12 @@ subsystem: trust
 tags: [log-key-rotation, chain-rule, key-rotation, signer, audit]
 status: in-progress
 requires: [03-13]
-provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint), install-bundle's log-key change (checkLogKeyChange, openRotatedKey, appendHandoverLocked; log_key_not_newer and rotated_key_unavailable at install), prepareGeneration's checkGenerationRole taking role log, doctor's replaced state]
+provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint), install-bundle's log-key change (checkLogKeyChange, openRotatedKey, appendHandoverLocked; log_key_not_newer and rotated_key_unavailable at install), prepareGeneration's checkGenerationRole taking role log, doctor's replaced state, PrepareGeneration and ca-rotate prepare taking role log (checkGenerationRole; retire-key keeps checkRotationRole, CA roles only)]
 affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
-  tasks: 7         # S1, S2, S4, S3, S6a, S6h and S6b of 10
-  commits: 11      # git rev-list --count 4baf21e..HEAD on the S6b branch with this record: S1, S2, S4, S3, S6a and S6h as merged, the toolchain pin (#138), S6b's RED, GREEN, record and its correction
+  tasks: 8         # S1, S2, S4, S3, S6a, S6h, S6b and S5 of 10
+  commits: 12      # git rev-list --count 4baf21e..HEAD on the S5 branch with this record: S1, S2, S4, S3, S6a, S6h and S6b as merged, the toolchain pin (#138), the docs change (#142), S5's RED, GREEN and this record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -1076,3 +1076,108 @@ class of deferred-items.md; that test changes no log key. It passed 5 runs of 5 
 under `-race`. The separate `go test -race -count=1 -timeout 15m ./...` then passed in 36
 packages, with 9 packages without tests and none failing. golangci-lint for GOOS linux,
 windows and darwin: 0 issues each.
+
+## S5: ca-rotate prepare --role log
+
+Base: `b8a6e98137d0c98e6448d04fe588264d12c1c2b6` (origin/main, PR #143, which holds S1, S2,
+S4, S3, S6a, S6h and S6b, and the docs change of PR #142). Branch `p03/13b-s5-prepare-log`.
+Commits: RED 288511d, GREEN 1edb761, then this record.
+
+**What changed.**
+- **Prepare** (internal/signer/rotate.go). The exported `PrepareGeneration`, which the
+  command calls, now checks its role with `checkGenerationRole`, as the internal
+  `prepareGeneration` already did (S6b). A log generation gets the checks a CA role gets:
+  the custody of log generation 1 (`rotation_custody_mismatch`), the next free slot (the
+  `used` locations of every stored generation row go to the backend), `rotation_key_revoked`
+  and the distinctness checks. Its row and `ca_generation` entry are written in one `logTx`,
+  the entry signed by the log key in force.
+- **The refusals**, all `rotation_role_not_supported`. `checkGenerationRole` (prepare) takes
+  user, host, machine and log; ops is refused naming 03-13c only, an unknown role naming the
+  four. `checkRotationRole` (retire-key) takes user, host and machine; ops is refused naming
+  03-13c, and log with its own text: retire-key removes draining CA keys, and removing an
+  earlier log key is 03-13d's.
+- **The command** (cmd/keyroster-signer/rotate.go): the `ca-rotate` summary and the help of
+  `prepare --role` name the log role; retire-key's help is unchanged. The output line and the
+  prepare file are the ones a CA role gets (`role log generation <N> ...`).
+- **The runbook**: the `rotation_role_not_supported` line of docs/runbooks/signer-install.md
+  says what prepare and retire-key take, and its pin in TestSignerInstallSwitchFences
+  (cmd/keyroster/runbook_test.go) changed with it, in the GREEN commit.
+- docs/cli-reference.md: the `ca-rotate` text and the prepare `--role` row follow the help.
+
+**Tests.**
+- TestPrepareLogGeneration (new, internal/signer/rotate_test.go), through the exported
+  `PrepareGeneration` and `RetireKeys`:
+  - `prepare_log_records_generation_2`: log generation 2, custody software, the backend's
+    location, one row and one `ca_generation` leaf naming it, whose checkpoint opens under
+    log generation 1; a start afterwards still serves generation 1.
+  - `prepare_log_after_rotation_records_generation_3`: after a log rotation installed
+    (S6b's `rotate` helper) and log generation 1 removed from the backend, prepare records
+    generation 3; its checkpoint opens under generation 2 and not under generation 1.
+  - `prepare_log_custody_mismatch_refused` (the `--key` path, a key of custody agent against
+    generation 1's software) and `prepare_log_revoked_key_refused` (a key revoked by key
+    through the running signer, as TestEmergencyPrepare does for user), each naming log and
+    writing nothing.
+  - `prepare_log_piv_takes_next_free_slot`: a test backend, `slotCard`, applying the piv
+    backend's slot rule (the first of 87 to 95 that no `used` entry names); user generation
+    2 takes 87, then log generation 2 takes 88, its provisioning call received `[87]` and its
+    row records 88.
+  - `prepare_ops_still_refused` (naming 03-13c and not log), `retire_key_log_refused`
+    (after a rotation: naming 03-13d, nothing written, log generation 1 still held) and
+    `retire_key_ops_refused` (naming 03-13c, nothing written).
+- TestCARotatePrepareLog/`ca_rotate_prepare_role_log` (new,
+  cmd/keyroster-signer/rotate_test.go): on the agent backend `ca-rotate prepare --role log
+  --key` exits 0 and prints exactly the generation line and the prepare file line; the
+  prepare file is log generation 2 of that key, custody agent; two log rows are stored;
+  doctor exits 0, the signer starts, audit verify of export-log's export passes and counts
+  one `ca_generation`; the help of `prepare` names the log role.
+- Two earlier leaves pinned prepare's refusal of the log role, and each lost only that
+  assertion in the RED commit (deviation 1).
+
+**RED** (288511d, run on b8a6e98's code). Failing on assertions, none on a build: every
+leaf of TestPrepareLogGeneration but `retire_key_ops_refused` (prepare of log refused
+`rotation_role_not_supported`; the ops text named log; retire-key of log named 03-13b, not
+03-13d), and `ca_rotate_prepare_role_log` (exit 1). The plan marks three of them red; the
+custody, revoked-key, slot, ops and retire-key-of-log leaves were red too, because they go
+through the exported function or pin the new texts. `retire_key_ops_refused` passed before
+the change, as it tests behaviour that stays.
+
+**GREEN** (1edb761, no test changed but the runbook pin): every new leaf passes. The plan's
+verify command (vet, gofmt and `go test -race` of internal/signer, cmd/keyroster-signer and
+cmd/keyroster) failed once in cmd/keyroster, TestAgentLifetime ("ssh-agent did not create
+.../agent.sock within 5 s", with the three packages running at once); that test passed
+alone, and the verify command then passed (exit 0).
+
+**Mutants** (on 1edb761, never committed; the sha256 of rotate.go equal before and after
+each; each run is `-run` TestPrepareLogGeneration, TestPrepareGeneration and
+TestRetireKey):
+1. `PrepareGeneration` back on `checkRotationRole`: killed by
+   `prepare_log_records_generation_2` and the four other `prepare_log_*` leaves.
+2. `checkGenerationRole` accepting ops (`return nil` for ops): killed by
+   `prepare_ops_still_refused` and `TestPrepareGeneration/role_ops_refused`.
+3. `RetireKeys` on `checkGenerationRole`: killed by `retire_key_log_refused` (the refusal is
+   then `no_draining_entry`) and `TestRetireKey/unsupported_role_refused`.
+
+**UNVERIFIED.**
+- The piv backend creating a log generation, on a card or on the fake card of a
+  `piv,pivfake` build: the slot rule is tested with the test backend `slotCard`.
+- The software and tpm backends creating a log generation from the command: the command
+  test uses the agent backend with `--key`; internal/signer's tests use the provisioning
+  test backend.
+- A root ceremony and an install of a log key prepared by the command: the ceremony flag is
+  S7's and the run end to end S8's.
+
+**Deviations.**
+1. Two existing leaves changed in the RED commit, each losing only its assertion that
+   prepare refuses the log role: TestPrepareGeneration/`role_log_refused` (the role list of
+   its loop drops log; `role_ops_refused` and `role_unknown_refused` stay), and
+   TestLogKeyRotationInstall/`prepare_exported_still_refuses_log`
+   (internal/signer/logkey_test.go, outside the task's file list), which keeps its
+   retire-key refusal and its nothing-written check under its old name.
+2. `prepare_log_piv_takes_next_free_slot` uses a test backend, not the fake card: that card
+   builds only with the tags `piv,pivfake` and cgo, in cmd/keyroster-signer/rotate_piv_test.go
+   (outside the task's file list), and the piv CI job runs only TestSignerRestartMixedBundle's
+   piv leg there.
+
+Changed lines (committed, against `b8a6e98`, before this record): 7 files, 281 insertions,
+29 deletions; of them code 36 and 23, tests 242 and 5, the runbook 3 and 1. go.mod and
+go.sum are unchanged.
