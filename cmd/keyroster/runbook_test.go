@@ -2705,6 +2705,7 @@ func TestLogKeyRotationRunbook(t *testing.T) {
 		{"export_not_after_ceremony", ca, "Never take it after the ceremony, and never rebuild it from files on the signer box"},
 		{"prepare_role_log", ca, "with `--role log` and `--out` naming `log-g2.json` in `incoming`"},
 		{"prepare_read_aloud", ca, "writes it in the transcript's `Log key rotation` row as the new log key fingerprint as read from the signer console"},
+		{"prepare_newest_generation", ca, "If more than one log generation is prepared, the ceremony must use the prepare file of the newest one, and the fingerprint read from the signer console at that prepare is what ties the file to it."},
 		{"install_log_line", ca, "`install-bundle` prints `installed bundle version <N>`, and its `log` line names the new key and its origin."},
 		{"install_one_transaction", ca, "The install writes the bundle, its install entry sealed by the old key and the new key's handover entry in one transaction: either all of it or nothing."},
 		{"refusal_previous_required", ca, "`install_previous_required`: no `--previous`; run it again with the export of step 1."},
