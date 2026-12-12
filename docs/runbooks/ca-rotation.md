@@ -27,6 +27,9 @@ the old one until its `trusted_until`, so that no certificate it signed
 is cut off early. Neither ceremony changes a root or the installation
 ID, so no CLI pin changes.
 
+The audit log's own key rotates in one ceremony of its own, in
+"Rotating the log key" below.
+
 Every CA entry stays in every later bundle: an aborted key stays listed
 as `retired`, a drained key as `draining` with its end, its generation
 number is never used again, and the next prepare makes the next
@@ -1108,6 +1111,213 @@ hosts that have not; that revocation may itself be refused
 the KRL, which they do as their certificates expire. UNVERIFIED: no test
 fills the KRL and then replaces the CA.
 
+## Rotating the log key
+
+The log key signs every checkpoint of the signer's audit log, and its
+origin names the log. One root ceremony replaces it with the next
+generation, prepared in the same backend with the custody of log
+generation 1. The old key seals the history it signed: the checkpoint
+that first covers the successor's install entry, the seal, is the old
+key's. In the same transaction the new key writes its `log_key_handover`
+entry and signs every checkpoint from then on. The CA keys and the ops
+key stay as they are, and certificates and logins do not change: no host
+agent or sshd reads the log key. What changes is what
+`keyroster audit verify` reads ("What the auditor reads" below).
+
+Before you start, four rules:
+
+- **One change per ceremony.** Do not combine a log-key rotation with a
+  CA change in one successor, even where `root sign` would build it: each
+  change is read on its own, and a refused install burns one change, not
+  two.
+- **The old key must open.** The install opens the log key in force to
+  sign the seal and refuses `bundle_key_unavailable`, writing nothing,
+  when it does not open. There is no way out of a lost log key in force
+  in this version: such a signer cannot serve either. Stop and escalate;
+  that case is 03-13d's.
+- **No way back.** The signer and audit verify refuse a log key that is
+  not a higher generation than the one in force (`log_key_not_newer`).
+  An installed change is never undone: the only way to another log key is
+  a new prepare and a new ceremony.
+- **The export comes first**, and the one taken after the seal is the
+  next `--previous`, as below.
+
+### 1. The export first
+
+The install needs `--previous`: an export of this log kept off the box,
+`/media/transfer/export.jsonl`, taken before the prepare. Use the copy
+that the last install's block put on the medium. If there is none, take
+one now, before anything else, with the block at the end of "Remove the
+old key and restart" (on a signer that is serving, its start changes
+nothing): the export onto the medium as the signer's user, and its audit
+verify with both roots pinned. Never take it after the ceremony, and
+never rebuild it from files on the signer box: an export made just before
+the install would come from the very database the install is meant to
+check, so the check could not fire.
+
+### 2. Prepare the next log key
+
+Run [signer-install.md](signer-install.md) "Prepare a CA key generation"
+with `--role log` and `--out` naming `log-g2.json` in `incoming`. It
+prints `role log generation 2 <fingerprint> <alg> <custody>` on the
+signer console. Read the fingerprint aloud to the second person, who
+did not run prepare and writes it in the transcript's `Log key rotation`
+row as the new log key fingerprint as read from the signer console.
+Nobody copies it from a file. Read the prepare file onto
+the medium as the signer's user:
+
+```
+S=/var/lib/keyroster-signer
+runuser -u keyroster-signer -- cat "$S/incoming/log-g2.json" >/media/transfer/log-g2.json
+```
+
+### 3. Sign the successor
+
+On the offline ceremony machine, every root that signs runs the same
+command and flags, with the fingerprint the second person wrote down:
+
+```
+keyroster root sign --prev /media/transfer/prev --prev-sha256 <recorded sha256> \
+  --roots roots.pub --threshold <N> --policy /media/transfer/prev/policy.json \
+  --out-dir /media/transfer/succ --agent-key SHA256:<root> \
+  --log-rotate /media/transfer/log-g2.json \
+  --log-rotate-fingerprint SHA256:<read aloud>
+```
+
+`--log-rotate-fingerprint` is mandatory. `root sign` compares it with the
+prepare file's key before anything is written or signed, and refuses a
+different one with `log_rotate_fingerprint_mismatch`: then stop, the file
+on the medium is not the key that was prepared. A prepare file of another
+role is refused naming its role.
+
+Run it first without `--confirm` and read the whole output. Check, and
+answer no to the prompt if anything differs:
+
+- **The CA-change section** comes right after `Successor of trust bundle`,
+  `Previous root keys` and `signatures needed:`, and reads
+  `CA entries: unchanged`.
+- **The root set.** `Root set: unchanged`. The `Root keys (threshold` line
+  of the summary lists the roots of the bundle in force at the agreed
+  threshold.
+- **The two key lines** right after it:
+  `Log key change: CHANGED SHA256:<old> -> SHA256:<new>, new origin keyroster/log/<...>`,
+  whose new fingerprint is the one in the transcript's `Log key rotation`
+  row, the new log key fingerprint as read from the signer console, and
+  whose old one is the log key in force; and `Ops key change: unchanged`.
+  The second person writes both fingerprints and the new origin in that
+  row as read from this output. The summary's `Log key:` line names the
+  new key and the same origin.
+- **The policy block**: `Policy in force:` names the policy version and
+  SHA-256 you pinned with `--prev-sha256`, and the next line reads
+  `Successor policy: unchanged, every field carried over`, with no
+  `WARNING: this successor changes` line.
+- **The PoP and WebAuthn lines** read as in force: `pop hosts=` or
+  `pop: none (`, and `webauthn rp_id ` with the origins in force.
+
+A confirmation given with `--confirm` skips this read point, so the first
+run of a ceremony never carries `--confirm`. The checks describe the
+output of this tool version; if `root sign` prints something these checks
+do not name, do not apply there: stop and answer no. Then verify the
+signed successor with `keyroster trust verify --prev` as after
+ceremony 1; it prints the same CA-change section and the same two key
+lines.
+
+### 4. Install with `--previous`
+
+On the signer, as the signer's user, as in "Install the switch": the
+earlier files are removed first, each copy refuses to overwrite, and the
+export is read from the medium, never from the signer box.
+
+```
+S=/var/lib/keyroster-signer
+systemctl stop keyroster-signer.service
+runuser -u keyroster-signer -- rm -f "$S/incoming/bundle.json" "$S/incoming/bundle.json.sigs" \
+  "$S/incoming/policy.json" "$S/incoming/policy.json.sigs" "$S/incoming/previous.jsonl" &&
+runuser -u keyroster-signer -- sh -c 'umask 077 && set -C && cat >"$1"' sh "$S/incoming/bundle.json" <"/media/transfer/succ/bundle.json" &&
+runuser -u keyroster-signer -- sh -c 'umask 077 && set -C && cat >"$1"' sh "$S/incoming/bundle.json.sigs" <"/media/transfer/succ/bundle.json.sigs" &&
+runuser -u keyroster-signer -- sh -c 'umask 077 && set -C && cat >"$1"' sh "$S/incoming/policy.json" <"/media/transfer/succ/policy.json" &&
+runuser -u keyroster-signer -- sh -c 'umask 077 && set -C && cat >"$1"' sh "$S/incoming/policy.json.sigs" <"/media/transfer/succ/policy.json.sigs" &&
+runuser -u keyroster-signer -- sh -c 'umask 077 && set -C && cat >"$1"' sh "$S/incoming/previous.jsonl" <"/media/transfer/export.jsonl" &&
+runuser -u keyroster-signer -g keyroster-signer -G tss -- keyroster-signer install-bundle --state-dir "$S" \
+  --bundle "$S/incoming/bundle.json" --policy "$S/incoming/policy.json" \
+  --previous "$S/incoming/previous.jsonl"
+```
+
+`install-bundle` prints `installed bundle version <N>`, and its `log`
+line names the new key and its origin. The install writes the bundle, its
+install entry sealed by the old key and the new key's handover entry in
+one transaction: either all of it or nothing. Its refusals, each of which
+writes nothing:
+
+- `install_previous_required`: no `--previous`; run it again with the
+  export of step 1.
+- `install_previous_invalid`: the file's last line is not a checkpoint of
+  this log, or it does not verify under the log key that the size rule
+  picks for its size; use the export-log file itself, never a fresh export
+  from the signer box.
+- `install_previous_not_extended`: this log does not extend the export;
+  the database was restored or changed after it. Stop and follow
+  signer-install.md "Restore from before the last switch".
+- `bundle_key_unavailable`: the log key in force does not open. There is
+  no way out in this version (above). The same name inside
+  `install_previous_invalid` means that the earlier log key an export from
+  before an earlier change needs does not open; use the export taken after
+  that change's seal.
+- `log_key_not_newer`: the successor names a log key that is no stored
+  log generation above the one in force, or one stored with another
+  algorithm or custody (a key prepared on another signer, or a generation
+  in force or replaced). The bundle is burned: prepare again and repeat
+  the ceremony.
+- `rotated_key_unavailable`: the new log key does not open, or its
+  checkpoint of the handover does not verify under the key the bundle
+  names; the transaction was rolled back. The bundle is burned: check the
+  backend, prepare again and repeat the ceremony.
+
+A refused bundle is burned as in "Install the switch": destroy every copy
+of it, and repeat from a fresh output directory. On any refusal except
+`install_previous_not_extended` and `bundle_key_unavailable` for the key
+in force, start the signer again on the bundle in force, so that issuance
+is not left down; it signs with the old log key, which the refusal left
+in force:
+
+```
+systemctl start keyroster-signer.service
+```
+
+### 5. The export after the seal
+
+After the install, run the block at the end of "Remove the old key and
+restart", after moving the earlier export aside as it says: the start,
+doctor, the export onto the medium and its audit verify. The signer signs
+every checkpoint with the new key from its first start. The audit verify
+reads the copy on the medium; it passes, names the new
+trust bundle, and its `checkpoint signed by:` line names the new log key
+as the log key of the trust bundle in force. That copy, taken after the
+seal, stays off the box for good: it is the `--previous` of the next
+install. Keep the export of step 1 as well.
+
+### What the auditor reads
+
+audit verify's `checkpoint signed by:` line names the log key that
+vouches for an export. An export that ends at the change is vouched for
+by the old key alone, and the line says so (`the previous log key: this
+export ends at trust bundle v<N>`); a later one by the new key (`the log
+key of the trust bundle in force`). export-log never writes an export
+that ends at a change, because the install commits the new key's handover
+entry with it, so such an export is a cut copy or a fork: escalate.
+export-log carries every change's seal on its checkpoint line (`seals`),
+and audit verify demands each one (`log_key_change_unsealed`); no seal is
+ever removed from the signer's database.
+
+A signer that finds its log resting at a seal or its logged bundles out
+of chain refuses to start (`log_ends_at_seal`,
+`logged_bundles_not_chained`); signer-install.md "Install a log-key
+change" says what to do. `keyroster revoke recover` with a restored
+export from before the change and a saved one after it prepares its
+request; do not apply that request to a signer that holds the trust
+bundle from before the change: stop, that is the lost-bundle case of
+03-13d.
+
 ## Run in CI
 
 `TestSwitchTracer`, `TestDrainBinding`, `TestRetireKey`,
@@ -1139,6 +1349,17 @@ in which neither user CA key is trusted, and revokes the retired key by
 key, which a host that kept the old bundle then refuses. UNVERIFIED: the
 emergency for the machine and host CA, a draining key revoked by key
 against sshd, and an older agent build.
+
+`TestLogKeyRotation` (the same job) rotates the log key on a running
+signer: an export, the prepare of log generation 2, the ceremony, the
+install refused without `--previous` and accepted with it, an issue under
+the new key, and an export after the seal that audit verify passes with
+and without the first export as `--previous`, naming the new key as the
+checkpoint's signer; then a restart and another issue.
+`TestRevokeRecoverLogRotation` prepares a recovery across the change and
+refuses a fork across it. UNVERIFIED: a log-key rotation on the TPM and
+PIV backends end to end (the e2e test runs the agent backend), every
+homelab signer, and the lost-bundle case (03-13d).
 
 CI runs the TPM path on swtpm over a Unix socket (custody `vtpm`) and the
 PIV path on an in-memory fake card. Real hardware is not exercised. In

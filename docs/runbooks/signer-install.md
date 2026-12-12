@@ -446,12 +446,14 @@ names the old key, and the ceremony and the rest of the rotation are in
 `--role log` prepares the next generation of the log key in the same way,
 with the same flags and checks: the new key must have the custody of log
 generation 1, and the output line reads `role log generation <N> ...`.
-That is as far as a log-key rotation goes today: the root ceremony step
-that reads a log prepare file, and the log-key procedure in
-docs/runbooks/ca-rotation.md, arrive with later parts of 03-13b. Until
-then a prepared log generation is installed by nothing and cannot be
-removed (03-13d), and with the piv backend it holds one of the shared
-generation slots.
+The root ceremony reads its prepare file with
+`keyroster root sign --log-rotate`, and the install of that successor
+makes the new key the log key: the procedure is "Rotating the log key" in
+docs/runbooks/ca-rotation.md, and its refusals are in "Install a log-key
+change" below. A prepared log generation that no installed bundle names
+cannot be removed (03-13d), and with the piv backend it holds one of the
+shared generation slots, so prepare the log key only for a ceremony that
+is planned.
 
 The refusals, by name, and what to do:
 
@@ -791,6 +793,62 @@ the old key again (next section). (Run in CI: TestSwitchTracer,
 TestInstallPrevious, TestInstallBundlePreviousFlag, TestDrainBinding,
 TestRetireKey, TestServeRefusesWhileBackendHoldsDrainingKey and
 TestDoctorSwitch. UNVERIFIED on a real signer host.)
+
+### Install a log-key change
+
+A successor signed with `keyroster root sign --log-rotate` changes the log
+key (docs/runbooks/ca-rotation.md, "Rotating the log key"). Its install
+needs `--previous` as a switch does, with the same copy of the newest
+saved export and the same three `install_previous_` refusals. One
+transaction writes the bundle, its install entry, whose checkpoint the
+old log key signs (the seal), and the new key's `log_key_handover` entry,
+whose checkpoint the new key signs: all of it or nothing. The signer
+signs with the new key from its next start. The refusals of a log-key
+change, by name, and what to do:
+
+- `bundle_key_unavailable`: at the install, the log key in force does not
+  open in the backend, so the seal cannot be signed; at start, the ops or
+  log key of the bundle in force does not open. For the log key in force there is no
+  way out in this version: the signer can neither seal a change nor serve.
+  Stop, keep the backend and the state directory as they are, and
+  escalate (03-13d). Inside `install_previous_invalid`, the same name
+  means that the earlier log key an export from before an earlier change
+  needs does not open: use the newest saved export, taken after that
+  change's seal.
+- `rotated_key_unavailable`: the new log key does not open, or its
+  checkpoint of the handover entry does not verify under the key the
+  bundle names; the transaction was rolled back and nothing was written.
+  Check the backend. The bundle is burned: prepare again and repeat the
+  ceremony.
+- `log_key_not_newer`, at the install: the successor names a log key that
+  is no stored log generation above the one in force, or one stored with
+  another algorithm or custody. Nothing was written. The bundle is burned:
+  prepare again on this signer and repeat the ceremony.
+
+The log refusals of a log-key change, which every walk of the log applies
+(at start, in doctor, and in install-bundle, prepare and retire-key):
+
+- `log_ends_at_seal`: the latest checkpoint is the seal of a log-key
+  change, which the install never leaves behind, because it commits the
+  new key's entry in the same transaction.
+- `logged_bundles_not_chained`: the trust bundles the log records are not
+  a chain, each the successor of the one before.
+- `log_key_not_newer`, in a walk: a logged bundle changes the log key to
+  no higher log generation logged before it.
+
+Each of these three means that the database was rewritten or cut. Stop,
+do not edit `signer.db`, and keep the database as it is: copy the state
+directory aside before anything else. Compare its audit log with the
+newest export kept off the box, entry by entry, to see where they part,
+then restore from a backup taken after that export, as the restore
+section below says. There is no other way out of these in this version;
+what a restore cannot repair is 03-13d's.
+
+(Run in CI: TestLogKeyRotationInstall, TestLogKeyRotationRead,
+TestLogWalkRules, TestInstallBundlePreviousSeals, TestDoctorLogKeyInForce
+and, end to end with the real binaries, TestLogKeyRotation in the
+`e2e-keyrotation` job. UNVERIFIED: a log-key change on a real signer host
+and on the TPM and PIV backends.)
 
 ## Snapshot restore: check the clock first
 
