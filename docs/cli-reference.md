@@ -605,10 +605,10 @@ Writes the successor of the policy in force that sets or changes its WebAuthn re
 ### root sign
 
 ```
-keyroster root sign --policy FILE --roots FILE --threshold N --out-dir DIR (--agent-key FP | --key FILE.age) [--ca-pubkeys FILE | --prev DIR --prev-sha256 HEX [CA flags]] [flags]
+keyroster root sign --policy FILE --roots FILE --threshold N --out-dir DIR (--agent-key FP | --key FILE.age) [--ca-pubkeys FILE | --prev DIR --prev-sha256 HEX [CA flags] [--log-rotate FILE --log-rotate-fingerprint SHA256:...]] [flags]
 ```
 
-Builds the trust bundle and signs the bundle and the policy with one root key. Prints a summary, asks you to type the first 8 hex digits of the bundle hash unless `--confirm` is given, and writes `bundle.json`, `policy.json` and their `.sigs` files into `--out-dir`. A genesis bundle needs `--ca-pubkeys`; a successor needs `--prev`. A document that already holds a signature by the key is not signed again. No positional arguments.
+Builds the trust bundle and signs the bundle and the policy with one root key. Prints a summary, asks you to type the first 8 hex digits of the bundle hash unless `--confirm` is given, and writes `bundle.json`, `policy.json` and their `.sigs` files into `--out-dir`. A genesis bundle needs `--ca-pubkeys`; a successor needs `--prev`. A successor replaces the log key with `--log-rotate` and the key's fingerprint; a fingerprint that is not the prepare file's key is refused as `log_rotate_fingerprint_mismatch` before anything is written or signed. A document that already holds a signature by the key is not signed again. No positional arguments.
 
 | Flag | Type | Default | Help |
 |---|---|---|---|
@@ -630,6 +630,8 @@ Builds the trust bundle and signs the bundle and the policy with one root key. P
 | `--ca-switch` | string, repeatable | none | with --prev, repeatable: ROLE switches the role's CA (ceremony 2): its next entry becomes active and its active entry draining until the floor plus --drain-allowance. A switch bundle the signer refuses is burned: it never leaves the signer host, every copy is destroyed, and the ceremony is repeated in a fresh --out-dir |
 | `--ca-emergency` | string, repeatable | none | replace a compromised CA key of ROLE in one ceremony: ROLE promotes its next key, ROLE=FILE makes the prepare file's key active (needs --ca-emergency-fingerprint) |
 | `--ca-emergency-fingerprint` | string, repeatable | none | the fingerprint of the --ca-emergency file's key, as read from the signer console |
+| `--log-rotate` | string | empty | with --prev: FILE is the log key's prepare file (keyroster-signer ca-rotate prepare --role log), whose key becomes the successor's log key (needs --log-rotate-fingerprint) |
+| `--log-rotate-fingerprint` | string | empty | with --log-rotate: SHA256:... is the new log key's fingerprint as read from the signer console |
 | `--drain-allowance` | duration | 24h | with --ca-switch: what the switch adds to the floor of the draining key's trusted_until, a whole number of seconds from 0 to 168h0m0s; the printed "install by" is the issued_at plus this, the time by which the signer must stop issuing with the old key (advice) |
 
 ## trust
