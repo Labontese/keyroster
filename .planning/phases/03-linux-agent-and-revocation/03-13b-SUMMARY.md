@@ -3,22 +3,22 @@ phase: 03-linux-agent-and-revocation
 plan: 13b
 subsystem: trust
 tags: [log-key-rotation, chain-rule, key-rotation, signer, audit]
-status: in-progress
+status: complete
 requires: [03-13]
-provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint), install-bundle's log-key change (checkLogKeyChange, openRotatedKey, appendHandoverLocked; log_key_not_newer and rotated_key_unavailable at install), prepareGeneration's checkGenerationRole taking role log, doctor's replaced state, PrepareGeneration and ca-rotate prepare taking role log (checkGenerationRole; retire-key keeps checkRotationRole, CA roles only), root sign --log-rotate and --log-rotate-fingerprint (parseLogRotateFile and readLogRotateFile beside the CA reader on the shared parsePrepareFile and readPrepareFile; log_rotate_fingerprint_mismatch)]
+provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint), install-bundle's log-key change (checkLogKeyChange, openRotatedKey, appendHandoverLocked; log_key_not_newer and rotated_key_unavailable at install), prepareGeneration's checkGenerationRole taking role log, doctor's replaced state, PrepareGeneration and ca-rotate prepare taking role log (checkGenerationRole; retire-key keeps checkRotationRole, CA roles only), root sign --log-rotate and --log-rotate-fingerprint (parseLogRotateFile and readLogRotateFile beside the CA reader on the shared parsePrepareFile and readPrepareFile; log_rotate_fingerprint_mismatch), TestLogKeyRotation in the e2e-keyrotation lane, the log-key rotation procedure in docs/runbooks/ca-rotation.md and its refusals in docs/runbooks/signer-install.md]
 affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
-  tasks: 9         # S1, S2, S4, S3, S6a, S6h, S6b, S5 and S7 of 10
-  commits: 13      # git rev-list --count 4baf21e..HEAD on the S7 branch with this record: S1, S2, S4, S3, S6a, S6h, S6b and S5 as merged, the toolchain pin (#138), the docs change (#142), S7's RED, GREEN and record
+  tasks: 10        # S1, S2, S4, S3, S6a, S6h, S6b, S5, S7 and S8 of 10
+  commits: 17      # git rev-list --count 4baf21e..HEAD on the S8 branch with this record: S1, S2, S4, S3, S6a, S6h, S6b, S5 and S7 as merged, the toolchain pin (#138), the docs changes (#142, #145), S8's two RED, two GREEN and record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
 # Phase 03 Plan 13b: the log-key rotation Summary
 
 The plan runs in ten slices, one pull request each, merged in the order S1, S2, S4, S3,
-S6a, S6h, S6b, S5, S7, S8 (see the plan; S6 was cut in three on 2026-12-11). 03-13b stays
-open until S8.
+S6a, S6h, S6b, S5, S7, S8 (see the plan; S6 was cut in three on 2026-12-11). S8 closes
+03-13b.
 
 ## S1: the chain rule for the ops and log entries, and the builder's log field
 
@@ -1329,3 +1329,126 @@ committed files after each):
 Changed lines (committed, against `f301cc0`, before this record): code 2 files, 117
 insertions and 25 deletions; tests 3 files, 179 insertions; goldens 2 new files, 71 lines.
 go.mod and go.sum are unchanged.
+
+## S8: end to end, revoke recover across a rotation, and the runbook
+
+Base: `678d6cb86c43939d6e8c76f1c1aec571c6610430` (origin/main, PR #146, which holds S1 to
+S7). Branch `p03/13b-s8-e2e-runbook`. Commits: RED baaaab4, GREEN 81003b3, a second pin 88c1ab8 with its
+sentence aa73cf1, then this record.
+
+**What changed.** No production code.
+- **TestLogKeyRotation** (test/e2e/key_rotation_test.go, tags `e2e e2ekeyrotation`) rotates
+  the log key with the real binaries, reusing the key-rotation helpers and the `--previous`
+  install of the switch: a signer and an issue; E1, the export taken first; `ca-rotate prepare
+  --role log` of generation 2 with the signer stopped; `root sign --log-rotate`, refused first
+  with a wrong `--log-rotate-fingerprint` (`log_rotate_fingerprint_mismatch`, no out-dir), then
+  signed, root sign and trust verify each printing `Log key change: CHANGED <old> -> <new>`,
+  `Ops key change: unchanged` and `CA entries: unchanged`; the install refused without
+  `--previous` (`install_previous_required`) and accepted with E1, its `log` line naming the new
+  key; a start, an issue and E2. E2 holds bundle v2's `bundle_install` followed by
+  `log_key_handover`, its checkpoint line carries one seal, of the old key's origin and of the
+  size that first covers the install, and its final checkpoint has the new origin. audit verify
+  of E2 with and without `--previous E1` exits 0 naming trust bundle v2 and
+  `checkpoint signed by: <generation 2> (the log key of the trust bundle in force)`. A second
+  restart, an issue, and the export after it verifies with `--previous E2`.
+- **The lane** (.github/workflows/e2e.yml, `e2e-keyrotation`): the `-run` list and the PASS
+  loop name `TestEmergencyCARotation|TestLogKeyRotation`. No job, matrix, check or timeout
+  changed.
+- **TestRevokeRecoverLogRotation** (cmd/keyroster/recover_test.go). The log builder of the
+  recover tests learns a log-key change as install-bundle writes it (the `ca_generation` entry,
+  the root-signed successor's `bundle_install`, the `log_key_handover`), signs each checkpoint
+  under the size rule and exports the seals as export-log does.
+  `recover_across_log_rotation`: a restored export under the old key and a saved one under the
+  new key with its seal pass the prefix rule, and the request carries the lost certificates on
+  both sides of the change. `recover_fork_across_rotation_refused`: a fork of the restored
+  export, which verifies on its own, is refused `recovery_fork` with no request written. The
+  tests stop where the request is written; applying it to a signer that holds the bundle from
+  before the change is 03-13d's lost-bundle case, and the runbook says stop.
+- **The runbooks.** docs/runbooks/ca-rotation.md gains "Rotating the log key": the export
+  first; the prepare, with the newest prepared generation's file tied to the ceremony by the
+  fingerprint read from the console; the ceremony's read list with both key lines; the install
+  with `--previous` and each refusal; the export after the seal kept off the box as the next
+  `--previous`; the advice against a CA change in the same successor; that the old key must
+  open, that nothing undoes a change but a new prepare and ceremony, and that a lost log key in
+  force has no way out in this version; how the auditor reads `checkpoint signed by:`; that
+  export-log carries every seal and none is removed. docs/runbooks/signer-install.md gains
+  "Install a log-key change", naming `bundle_key_unavailable`, `rotated_key_unavailable`,
+  `log_key_not_newer`, `log_ends_at_seal` and `logged_bundles_not_chained` with what the
+  operator does (for a rewritten database: keep it, compare it with the newest off-box export,
+  restore); its prepare section points at the procedure instead of saying that nothing installs
+  a prepared log generation. The ceremony transcript template gains the log-key row.
+- docs/adr/0012: "Built today" and the Consequences bullet on the advice describe what exists
+  now. docs/cli-reference.md: the `install-bundle --previous` help, which the code's help had
+  extended in S6b, now matches it.
+
+**Tests.**
+- TestLogKeyRotationRunbook (new, cmd/keyroster/runbook_test.go): one leaf per new sentence and
+  refusal name of the two runbooks, and the prepare section's old sentences absent.
+- TestRootCeremonyPolicyChecks: the new `log_rotate_sign` window carries every successor
+  check plus both key lines and the fingerprint refusal; the transcript window the log-key row;
+  the output prefixes `Log key change: CHANGED ` and `Ops key change: unchanged`.
+- TestCARotationInstallBlocks: the log-key install block, five files, `--previous` on the
+  copied export from the medium.
+- TestSignerInstallSwitchFences: the prepare pin names the sentence that replaces "installed by
+  nothing".
+
+**RED** (baaaab4 run with the runbook text of 678d6cb, 88c1ab8 with that of 81003b3). Failing
+on assertions, none on a build: the 42 TestLogKeyRotationRunbook leaves, TestRootCeremonyPolicyChecks'
+`log_rotate_sign`, `transcript_template` and `output_prefixes`, TestCARotationInstallBlocks'
+`rotating_the_log_key`, TestSignerInstallSwitchFences, and `prepare_newest_generation`. The two
+recover leaves passed before any change: the slice adds no code, and the mutants below show
+that they fail when the behaviour they guard goes.
+
+**GREEN** (81003b3 and aa73cf1, no test changed). Each part of the plan's verify command
+passed, with its e2e loop run inside a namespace wrapper that gives the test a private
+`/etc/hosts` naming `keyroster.localhost`, because that name does not resolve in the local
+WSL; the `-race` run of cmd/keyroster and the two workflow greps ran as written outside it.
+go test times:
+
+| OpenSSH | TestEmergencyCARotation | TestLogKeyRotation | package |
+|---|---|---|---|
+| 9.5p1 | 76.22 s | 0.64 s | 99.06 s |
+| 10.5p1 | 76.95 s | 0.59 s | 137.30 s |
+
+TestLogKeyRotation is short because it runs no sshd, server or host agent: its steps are the
+signer, the ceremony tools and audit verify.
+
+**Mutants** (never committed; each file's sha256 equal to the committed one after each):
+1. export-log's seals dropped (internal/audit/export.go, `_, err = seals(...)`): killed by
+   TestLogKeyRotation at step 5 (`E2's checkpoint line carries 0 seals`), through the e2e loop
+   in the wrapper on 9.5p1.
+2. audit verify opening `--previous` under the final log key instead of the size rule's
+   (internal/audit/verify.go, `logKeys[len(logKeys)-1:].open`): killed by
+   `recover_across_log_rotation` (`recovery_fork`, the restored checkpoint not signed by the new
+   key).
+3. revoke recover's prefix check without `Previous` (cmd/keyroster/recover.go): killed by
+   `recover_fork_across_rotation_refused` (exit 0 and a request written).
+4. The runbook pins, in one run: the no-seal-removed clause cut, `log_ends_at_seal` renamed in
+   signer-install.md, the transcript row removed, and the newest-generation sentence removed,
+   killed by `every_seal_carried`, `si_log_ends_at_seal`, `transcript_template` and
+   `prepare_newest_generation` respectively.
+
+**UNVERIFIED and not covered.**
+- A log-key rotation on the TPM and PIV backends end to end (the e2e test runs the agent
+  backend), and on any real signer host.
+- The lost-bundle case: a recovery request across a change applied to a signer that holds the
+  bundle from before it (03-13d).
+- A lost log key in force: there is no way out in this version (03-13d).
+- With more than one log generation prepared, the install accepts a successor naming any of
+  them above the one in force; the runbook tells the operator to use the newest one's file,
+  and nothing in the code enforces that.
+- Both CI lanes' PASS lines for TestLogKeyRotation: they run on the pull request.
+
+Changed lines (committed, against `678d6cb`, before this record): tests 3 files, 509
+insertions and 11 deletions; workflow 1 file, 2 and 2; runbooks 3 files, 289 insertions and 6
+deletions. go.mod and go.sum are unchanged.
+
+## The plan as built
+
+03-13b built the root-signed rotation of the log key (D-14): the chain rule for the ops and
+log entries, the ceremony's log and ops lines and `root sign --log-rotate`, `ca-rotate prepare
+--role log`, install-bundle's change sealed by the old key and taken over by the new one in one
+transaction (leaf kind 17), the signer's walks and audit verify across changes under the size
+rule with every seal demanded, export-log's seals, an end-to-end test in the `e2e-keyrotation`
+lane, and the runbook procedure. KEY-08 stays pending until 03-13c, the ops key's rotation.
+The lost-bundle case after a rotation and the removal of earlier log keys are 03-13d's.
