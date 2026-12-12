@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -65,6 +67,17 @@ type logBuilder struct {
 	krlVersion uint64
 	issued     map[uint64]*ssh.Certificate
 	request    byte
+	// rotations are the log-key changes logged so far (03-13b), in log
+	// order.
+	rotations []logRotation
+}
+
+// logRotation is a log-key change: its bundle_install entry's index and
+// the log key in force before it, which signs the checkpoint of size at+1
+// (the seal) and of every smaller size (03-13b).
+type logRotation struct {
+	at  int
+	old ssh.Signer
 }
 
 // signerOf is the ssh.Signer of one of e's online keys.
@@ -131,6 +144,7 @@ func (b *logBuilder) clone() *logBuilder {
 	c := *b
 	c.leaves = append([][]byte(nil), b.leaves...)
 	c.entries = append([]krl.Entry(nil), b.entries...)
+	c.rotations = append([]logRotation(nil), b.rotations...)
 	c.issued = map[uint64]*ssh.Certificate{}
 	for k, v := range b.issued {
 		c.issued[k] = v
@@ -352,13 +366,22 @@ func (b *logBuilder) lookup(serial uint64) ([]byte, string, uint64, bool) {
 	return c.SignatureKey.Marshal(), c.KeyId, c.ValidBefore, true
 }
 
-// export writes the first n leaves (all when n < 0), checkpointed by the
-// log key, as an export file.
-func (b *logBuilder) export(n int) string {
-	b.t.Helper()
-	if n < 0 {
-		n = len(b.leaves)
+// keyFor is the log key that signs the checkpoint of size n under the size
+// rule (03-13b): the old key of the first log-key change whose
+// bundle_install entry is at index n-1 or later, else the key in force.
+func (b *logBuilder) keyFor(n int) ssh.Signer {
+	for _, r := range b.rotations {
+		if n <= r.at+1 {
+			return r.old
+		}
 	}
+	return b.logKey
+}
+
+// checkpoint is the checkpoint of the first n leaves, signed by keyFor(n)
+// under its origin.
+func (b *logBuilder) checkpoint(n int) []byte {
+	b.t.Helper()
 	var hashes [][]byte
 	for _, l := range b.leaves[:n] {
 		hashes = append(hashes, tlog.HashLeaf(l))
@@ -371,8 +394,9 @@ func (b *logBuilder) export(n int) string {
 	if err != nil {
 		b.t.Fatal(err)
 	}
-	origin := tlog.Origin(b.logKey.PublicKey())
-	ns, err := tlog.NewNoteSigner(origin, b.logKey)
+	key := b.keyFor(n)
+	origin := tlog.Origin(key.PublicKey())
+	ns, err := tlog.NewNoteSigner(origin, key)
 	if err != nil {
 		b.t.Fatal(err)
 	}
@@ -380,13 +404,99 @@ func (b *logBuilder) export(n int) string {
 	if err != nil {
 		b.t.Fatal(err)
 	}
+	return note
+}
+
+// sealSource is memSource with the stored checkpoints export-log reads for
+// the seals (audit.SealSource, 03-13b): at answers each size with its
+// checkpoint.
+type sealSource struct {
+	memSource
+	at func(size uint64) []byte
+}
+
+func (s *sealSource) ReadLogWithCheckpoints(ctx context.Context, fn func(uint64, []byte) error, sizes func() []uint64) ([]byte, uint64, [][]byte, error) {
+	note, n, err := s.ReadLog(ctx, fn)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	var at [][]byte
+	for _, size := range sizes() {
+		at = append(at, s.at(size))
+	}
+	return note, n, at, nil
+}
+
+// export writes the first n leaves (all when n < 0) as an export file,
+// checkpointed by the log key the size rule picks for n, with the seal of
+// every log-key change below n, as export-log writes them (03-13b).
+func (b *logBuilder) export(n int) string {
+	b.t.Helper()
+	if n < 0 {
+		n = len(b.leaves)
+	}
+	src := &sealSource{memSource: memSource{leaves: b.leaves[:n], note: b.checkpoint(n)},
+		at: func(size uint64) []byte { return b.checkpoint(int(size)) }} //nolint:gosec // G115: test size
 	var buf bytes.Buffer
-	if _, err := audit.Export(context.Background(), &buf, &memSource{leaves: b.leaves[:n], note: note}); err != nil {
+	if _, err := audit.Export(context.Background(), &buf, src); err != nil {
 		b.t.Fatal(err)
 	}
 	p := filepath.Join(b.t.TempDir(), "export.jsonl")
 	writeTestFile(b.t, p, buf.Bytes())
 	return p
+}
+
+// rotateLog logs a log-key change as install-bundle writes one (03-13b): a
+// ca_generation entry of log generation 2, a fresh key with the algorithm
+// and custody of the bundle in force; the bundle_install entry of the
+// root-signed successor that names it, whose checkpoint (the seal) is the
+// old key's; and the new key's log_key_handover entry. Every later
+// checkpoint is the new key's.
+func (b *logBuilder) rotateLog() {
+	b.t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	next, err := ssh.NewSignerFromKey(k)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	pub := next.PublicKey()
+	gen, err := (&tlog.CAGenerationBody{Role: "log", Generation: 2, PublicKey: pub.Marshal(), Alg: pub.Type(), Custody: b.bundle.Log.Custody}).Encode()
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	b.add(tlog.KindCAGeneration, gen)
+	prev, err := b.bundle.Canonical()
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	succ := *b.bundle
+	succ.Version, succ.Prev = b.bundle.Version+1, trust.SHA256Hex(prev)
+	succ.Log = trust.LogEntry{Key: trust.FormatKey(pub), Alg: pub.Type(), Custody: b.bundle.Log.Custody, Origin: tlog.Origin(pub)}
+	doc, err := succ.Canonical()
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	rootSigner, err := ssh.NewSignerFromKey(b.e.root)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	sig, err := sshsig.Sign(rand.Reader, rootSigner, trust.NamespaceBundle, doc)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	pol := bundleDocs(b.t, b.e)
+	b.install(&tlog.BundleInstallBody{BundleVersion: succ.Version, Bundle: doc, BundleSigs: sig, Policy: pol.Policy, PolicySigs: pol.PolicySigs})
+	old := b.logKey
+	b.rotations = append(b.rotations, logRotation{at: len(b.leaves) - 1, old: old})
+	b.logKey = next
+	handover, err := (&tlog.LogKeyHandoverBody{BundleVersion: succ.Version, OldKey: old.PublicKey().Marshal(), NewKey: pub.Marshal()}).Encode()
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	b.add(tlog.KindLogKeyHandover, handover)
 }
 
 // recoverScenario is the common log: the genesis bundle, certificate c1,
@@ -1242,6 +1352,99 @@ func TestRevokeRecover(t *testing.T) {
 		r, err := wire.ParseRecoveryRequest(readTestFile(t, out))
 		if err != nil || len(r.Certificates) != 1 {
 			t.Fatalf("request %+v, %v; want U carried once", r, err)
+		}
+	})
+}
+
+// newRotationRecoverScenario is newRecoverScenario across a log-key change
+// (03-13b): after the restored export's end the saved log issues lost user
+// certificate U, rotates the log key (rotateLog), issues lost host
+// certificate H, revokes c1 and publishes. The restored export is the old
+// key's; the saved one ends under the new key and carries the change's
+// seal. fork is the log as it stood at the restored export's end.
+func newRotationRecoverScenario(t *testing.T) (s *recoverScenario, fork *logBuilder) {
+	t.Helper()
+	e := newDirEnv(t, 1, 1)
+	b := newLogBuilder(t, e, nil)
+	s = &recoverScenario{e: e, b: b}
+	s.c1 = b.issue(trust.RoleUser)
+	b.publish()
+	s.restoredN = len(b.leaves)
+	fork = b.clone()
+	s.u = b.issue(trust.RoleUser)
+	b.rotateLog()
+	s.h = b.issue(trust.RoleHost)
+	b.revokeSerial(s.c1)
+	b.publish()
+	s.restored, s.saved = b.export(s.restoredN), b.export(-1)
+	s.out = filepath.Join(t.TempDir(), "recovery.req")
+	return s, fork
+}
+
+// verifyExport is audit.Verify of the export file path on e's saved trust
+// pins.
+func verifyExport(t *testing.T, e *dirEnv, path string) (*audit.Report, error) {
+	t.Helper()
+	f, err := os.Open(path) //nolint:gosec // G304: a test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	return audit.Verify(f, audit.Options{Pins: e.cfg.TrustPins, Threshold: e.cfg.TrustThreshold})
+}
+
+// TestRevokeRecoverLogRotation (03-13b): keyroster revoke recover applies
+// the prefix rule across a log-key change. A restored export taken before
+// the change, under the old log key, and a saved one after it, under the
+// new key with the change's seal, pass it, and the request carries the
+// lost certificates of both sides of the change; a fork of the restored
+// export is still refused. The test stops where the request is written:
+// applying it to a signer that holds the bundle before the change is the
+// lost-bundle case of 03-13d, where the runbook says stop.
+func TestRevokeRecoverLogRotation(t *testing.T) {
+	t.Run("recover_across_log_rotation", func(t *testing.T) {
+		s, _ := newRotationRecoverScenario(t)
+		// The exports are the shapes this test is about: the restored one
+		// signed by the old key, the saved one by the new key, across one
+		// change whose seal its checkpoint line carries.
+		oldKey := signerOf(t, s.e, "log").PublicKey()
+		restored, err := verifyExport(t, s.e, s.restored)
+		if err != nil || !bytes.Equal(restored.CheckpointKey.Marshal(), oldKey.Marshal()) {
+			t.Fatalf("the restored export: %v; want it verified and signed by the old log key", err)
+		}
+		saved, err := verifyExport(t, s.e, s.saved)
+		if err != nil || bytes.Equal(saved.CheckpointKey.Marshal(), oldKey.Marshal()) || saved.EndsAtChange || saved.Bundle.Version != 2 {
+			t.Fatalf("the saved export: %v; want it verified under trust bundle v2 and signed by the new log key", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(readTestFile(t, s.saved))), "\n")
+		var last audit.ExportLine
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil || len(last.Seals) != 1 {
+			t.Fatalf("the saved export's checkpoint line carries %d seals (%v), want the change's one", len(last.Seals), err)
+		}
+		code, out, errOut := s.run(t)
+		if code != 0 {
+			t.Fatalf("exit %d:\n%s%s", code, out, errOut)
+		}
+		r := s.request(t)
+		got := carried(t, r)
+		if len(got) != 2 || !got[s.u.Serial] || got[s.h.Serial] {
+			t.Fatalf("carried %v, want U (before the change) revoked and H (after it) kept", got)
+		}
+		if len(r.Imports) != 1 || r.RestoredSize != uint64(s.restoredN) || r.InstallationID != s.e.bundle.InstallationID { //nolint:gosec // G115: test size
+			t.Fatalf("request %+v", r)
+		}
+	})
+	t.Run("recover_fork_across_rotation_refused", func(t *testing.T) {
+		s, fork := newRotationRecoverScenario(t)
+		fork.issue(trust.RoleMachine)
+		s.restored = fork.export(-1)
+		// The fork verifies on its own: what refuses it is the prefix rule.
+		if _, err := verifyExport(t, s.e, s.restored); err != nil {
+			t.Fatalf("the fork's export: %v; want it verified on its own", err)
+		}
+		code, _, errOut := s.run(t)
+		if code == 0 || !strings.Contains(errOut, "recovery_fork") || fileExists(s.out) {
+			t.Fatalf("a fork of the old key's log against a saved export across the change: exit %d, want recovery_fork and no request:\n%s", code, errOut)
 		}
 	})
 }

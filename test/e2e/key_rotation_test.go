@@ -439,3 +439,186 @@ func TestEmergencyCARotation(t *testing.T) {
 	}
 	t.Log(keyRotLine)
 }
+
+// logRotLine is logged once, as TestLogKeyRotation's last statement, so
+// that the lane's log shows the test ran to its end (03-13b).
+const logRotLine = "log-key rotation: log generation 2 took over under its seal, the export across the change verified, and the signer restarted twice on the new key"
+
+// logRotExport is an export-log file read line by line: the leaf lines'
+// kinds and bundle versions, and the checkpoint line's note and seals
+// (03-13b).
+type logRotExport struct {
+	kinds    []string
+	versions []uint64 // bundle_version of a bundle_install line, else 0
+	note     string
+	seals    []string
+}
+
+// readLogRotExport parses the export-log file path.
+func readLogRotExport(t *testing.T, path string) logRotExport {
+	t.Helper()
+	data, err := os.ReadFile(path) //nolint:gosec // test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e logRotExport
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	for i, l := range lines {
+		var line struct {
+			Decoded    json.RawMessage `json:"decoded"`
+			Checkpoint string          `json:"checkpoint"`
+			Seals      []string        `json:"seals"`
+		}
+		if err := json.Unmarshal([]byte(l), &line); err != nil {
+			t.Fatalf("export line %d: %v", i, err)
+		}
+		if i == len(lines)-1 {
+			e.note, e.seals = line.Checkpoint, line.Seals
+			break
+		}
+		var d struct {
+			Kind          string `json:"kind"`
+			BundleVersion uint64 `json:"bundle_version"`
+		}
+		if err := json.Unmarshal(line.Decoded, &d); err != nil {
+			t.Fatalf("export line %d: %v", i, err)
+		}
+		e.kinds, e.versions = append(e.kinds, d.Kind), append(e.versions, d.BundleVersion)
+	}
+	return e
+}
+
+// noteHead is the origin line and the size line of a signed checkpoint
+// note.
+func noteHead(note string) (origin, size string) {
+	l := strings.SplitN(note, "\n", 3)
+	if len(l) < 3 {
+		return "", ""
+	}
+	return l[0], l[1]
+}
+
+// TestLogKeyRotation (03-13b, D-14, KEY-08) rotates the log key end to
+// end with the real binaries, as docs/runbooks/ca-rotation.md "Rotating
+// the log key" does: export E1, prepare log generation 2 with the signer
+// stopped, root sign --log-rotate (a wrong fingerprint refused first),
+// install with --previous E1 (refused without it), start, issue, export
+// E2. E2's checkpoint line carries the old key's seal of the change, the
+// new key's log_key_handover entry follows the change, and audit verify of
+// E2, with and without --previous E1, names generation 2 as the signer of
+// the final checkpoint. The signer then restarts once more and issues
+// (the e2e-keyrotation lane, 9.5p1 and 10.5p1).
+func TestLogKeyRotation(t *testing.T) {
+	// 1. A signer under a generated root, c1, and E1, the export taken
+	// before anything of the rotation (the install's --previous).
+	login := currentUser(t)
+	keys := t.TempDir()
+	sg := prepareSigner(t, bootstrapOpts{})
+	stop := serveStoppable(t, sg)
+	rootFP, rootsPub := sg.RootFingerprints[0], filepath.Join(filepath.Dir(sg.BundleDir), "roots.pub")
+	issueAgentCert(t, sg, "c1", login)
+	e1 := sg.exportLog(t)
+	fp1 := fingerprint(t, sg.LogPub)
+	v1, err := os.ReadFile(filepath.Join(sg.BundleDir, "bundle.json")) //nolint:gosec // test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := trust.ParseBundle(v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Prepare log generation 2 with the signer stopped, then serve on.
+	stop()
+	k2 := filepath.Join(keys, "log_g2")
+	sshKeygen(t, "-q", "-t", "ed25519", "-N", "", "-C", "log-g2", "-f", k2)
+	sshAdd(t, sg.RoleAgent, k2)
+	fp2 := fingerprint(t, k2+".pub")
+	prepared := filepath.Join(keys, "log-g2.json")
+	if code, out := sg.signerCmd(t, "ca-rotate", "prepare", "--state-dir", sg.StateDir, "--role", "log", "--key", fp2, "--out", prepared); code != 0 ||
+		!strings.Contains(out, "role log generation 2 "+fp2) {
+		t.Fatalf("step 2: ca-rotate prepare --role log exited %d:\n%s", code, out)
+	}
+	stop = serveStoppable(t, sg)
+
+	// 3. The ceremony: a wrong fingerprint is refused before anything is
+	// written; the right one signs, and root sign and trust verify each
+	// print the log key's change and the unchanged ops key.
+	wrong := filepath.Join(keys, "succ-wrong-fp")
+	if code, out := keyrosterWithAgent(t, sg.RootAgent, "root", "sign", "--prev", sg.BundleDir, "--prev-sha256", trust.SHA256Hex(v1),
+		"--roots", rootsPub, "--threshold", "1", "--policy", filepath.Join(sg.BundleDir, "policy.json"), "--out-dir", wrong,
+		"--agent-key", rootFP, "--log-rotate", prepared, "--log-rotate-fingerprint", rootFP, "--confirm", "00000000"); code != 1 ||
+		!strings.Contains(out, "log_rotate_fingerprint_mismatch") {
+		t.Fatalf("step 3: root sign with a wrong --log-rotate-fingerprint exited %d, want 1 and log_rotate_fingerprint_mismatch:\n%s", code, out)
+	}
+	if _, err := os.Stat(wrong); !os.IsNotExist(err) {
+		t.Fatalf("step 3: %s exists after the refused root sign (stat error %v)", wrong, err)
+	}
+	succ := filepath.Join(keys, "succ-log-rotate")
+	out := keyRotCeremony(t, sg.RootAgent, rootFP, rootsPub, sg.BundleDir, trust.SHA256Hex(v1), succ,
+		"--log-rotate", prepared, "--log-rotate-fingerprint", fp2)
+	for _, want := range []string{"Log key change: CHANGED " + fp1 + " -> " + fp2 + ", new origin ", "Ops key change: unchanged\n", "CA entries: unchanged\n"} {
+		if n := strings.Count(out, want); n != 2 {
+			t.Fatalf("step 3: root sign and trust verify print %q %d times, want once each:\n%s", want, n, out)
+		}
+	}
+	v2, err := os.ReadFile(filepath.Join(succ, "bundle.json")) //nolint:gosec // test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := trust.ParseBundle(v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. The install with the signer stopped: refused without --previous,
+	// then installed with --previous E1, as the switch's install is.
+	stop()
+	install := []string{"install-bundle", "--state-dir", sg.StateDir, "--bundle", filepath.Join(succ, "bundle.json"), "--policy", filepath.Join(succ, "policy.json")}
+	if code, out := sg.signerCmd(t, install...); code == 0 || !strings.Contains(out, "install_previous_required") {
+		t.Fatalf("step 4: install-bundle of the log-key change without --previous exited %d, want install_previous_required:\n%s", code, out)
+	}
+	if code, out := sg.signerCmd(t, append(install, "--previous", e1)...); code != 0 ||
+		!strings.Contains(out, "installed bundle version 2") || !strings.Contains(out, "log         "+fp2+" ") {
+		t.Fatalf("step 4: install-bundle --previous of the log-key change exited %d, want version 2 with log key %s:\n%s", code, fp2, out)
+	}
+
+	// 5. The first restart on the new key, an issuance and E2.
+	stop = serveStoppable(t, sg)
+	issueAgentCert(t, sg, "c2", login)
+	e2 := sg.exportLog(t)
+	x := readLogRotExport(t, e2)
+	at := -1
+	for i, k := range x.kinds {
+		if k == "bundle_install" && x.versions[i] == 2 {
+			at = i
+		}
+	}
+	if at < 0 || at+1 >= len(x.kinds) || x.kinds[at+1] != "log_key_handover" {
+		t.Fatalf("step 5: E2's entries %q (bundle versions %v): want bundle v2's bundle_install followed by log_key_handover", x.kinds, x.versions)
+	}
+	if len(x.seals) != 1 {
+		t.Fatalf("step 5: E2's checkpoint line carries %d seals, want the one of the change at entry %d", len(x.seals), at)
+	}
+	if origin, size := noteHead(x.seals[0]); origin != b1.Log.Origin || size != strconv.Itoa(at+1) {
+		t.Fatalf("step 5: E2's seal is of origin %q and size %q, want the old key's origin %q and size %d", origin, size, b1.Log.Origin, at+1)
+	}
+	if origin, _ := noteHead(x.note); origin != b2.Log.Origin {
+		t.Fatalf("step 5: E2's final checkpoint is of origin %q, want the new key's %q", origin, b2.Log.Origin)
+	}
+	signedBy := "checkpoint signed by: " + fp2 + " (the log key of the trust bundle in force)\n"
+	for _, extra := range [][]string{nil, {"--previous", e1}} {
+		if code, out := auditVerify(t, sg, e2, extra...); code != 0 || !strings.Contains(out, "trust bundle v2") || !strings.Contains(out, signedBy) {
+			t.Fatalf("step 5: audit verify %v of E2 exited %d, want 0 naming trust bundle v2 and %q:\n%s", extra, code, signedBy, out)
+		}
+	}
+
+	// 6. The second restart, and an issuance.
+	stop()
+	_ = serveStoppable(t, sg) // serve stops at the test's cleanup
+	issueAgentCert(t, sg, "c3", login)
+	if code, out := auditVerify(t, sg, sg.exportLog(t), "--previous", e2); code != 0 || !strings.Contains(out, signedBy) {
+		t.Fatalf("step 6: audit verify --previous E2 of the export after the second restart exited %d:\n%s", code, out)
+	}
+	t.Log(logRotLine)
+}

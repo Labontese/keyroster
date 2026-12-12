@@ -257,7 +257,10 @@ func successorSigningSections() []*signingSection {
 				// The switch (03-12e2).
 				"CA switch: role, new active fingerprint, draining fingerprint, trusted until and install by as read by", "doctor's pre-switch line",
 				// The emergency replacement (03-13).
-				"CA emergency: role, the retired fingerprint"}},
+				"CA emergency: role, the retired fingerprint",
+				// The log-key rotation (03-13b).
+				"Log key rotation: the new log key fingerprint as read from the signer console by",
+				"the old and new fingerprints and the new origin on the `Log key change: CHANGED` line of `root sign`"}},
 		{id: "ca_next_sign", file: "ca-rotation.md", section: "Ceremony 1",
 			want: caChecks("none -> next", "fingerprint as read from the signer console")},
 		{id: "ca_abort_sign", file: "ca-rotation.md", section: "Abort",
@@ -273,6 +276,14 @@ func successorSigningSections() []*signingSection {
 		{id: "ca_emergency_sign", file: "ca-rotation.md", section: "Emergency: a CA key is compromised",
 			start: "### Sign the emergency successor", end: "### Install the emergency successor",
 			want: caChecks("active -> retired; EMERGENCY: retired without a drain", "none -> active", "next -> active", "ca_emergency_fingerprint_mismatch")},
+		// The log-key rotation (03-13b): the checks of every successor
+		// signing, both key lines, the unchanged CA entries, the transcript
+		// row and the fingerprint refusal.
+		{id: "log_rotate_sign", file: "ca-rotation.md", section: "Rotating the log key",
+			start: "### 3. Sign the successor", end: "### 4. Install with `--previous`",
+			want: caChecks("CA entries: unchanged", "Log key change: CHANGED SHA256:<old> -> SHA256:<new>, new origin", "Ops key change: unchanged",
+				"`Log key:` line names the new key and the same origin", "the new log key fingerprint as read from the signer console",
+				"log_rotate_fingerprint_mismatch", "same CA-change section and the same two key lines")},
 		{id: "host_setup_pop", file: "host-setup.md", section: "Registering a host in the directory",
 			want: []string{"successor_pop", "CHANGED"}},
 		{id: "machine_identities_pop", file: "machine-identities.md", section: "Renewal needs pop.machines",
@@ -370,6 +381,8 @@ var policyCheckPrefixes = []string{
 	"active -> draining, trusted until", "install by ", "next -> active",
 	// The emergency replacement (03-13).
 	"active -> retired; EMERGENCY", "none -> active",
+	// The log-key rotation (03-13b).
+	"Log key change: CHANGED ", "Ops key change: unchanged",
 }
 
 // TestRootCeremonyPolicyChecks (03-14b, F04, F14): every successor-signing
@@ -833,7 +846,7 @@ func TestSignerInstallSwitchFences(t *testing.T) {
 		"deleted from the token", "a fresh export", "lost switch bundle", "does not hold the old key",
 		"is a prefix of the newest saved export", "prepare takes the roles user, host, machine and log, and the ops key rotates in 03-13c",
 		"removing an earlier log key is 03-13d's", "those cases are 03-13d's",
-		"a prepared log generation is installed by nothing and cannot be removed (03-13d), and with the piv backend it holds one of the shared generation slots",
+		"A prepared log generation that no installed bundle names cannot be removed (03-13d), and with the piv backend it holds one of the shared generation slots",
 		"prepare refuses such a key for role log all the same",
 	} {
 		if !strings.Contains(flat, want) {
@@ -1420,8 +1433,10 @@ func TestCARotationSwitchRunbook(t *testing.T) {
 		for _, p := range moveAsideBeforeExports(data) {
 			t.Errorf("ca-rotation.md: %s", p)
 		}
-		if n != 2 {
-			t.Errorf("%d export-log commands in ca-rotation.md, want 2 (after ceremony 1's install and after the switch)", n)
+		// The third is the log-key rotation's export before its prepare
+		// (03-13b), the anchor of that install.
+		if n != 3 {
+			t.Errorf("%d export-log commands in ca-rotation.md, want 3 (after ceremony 1's install, after the switch and before a log-key rotation's prepare)", n)
 		}
 		for _, b := range fencedBlocks(caRotationWindow(t, data, "Install the switch")) {
 			for _, l := range b {
@@ -1520,6 +1535,8 @@ func TestCARotationInstallBlocks(t *testing.T) {
 	}{
 		{"Install the successor", []string{"bundle.json", "bundle.json.sigs", "policy.json", "policy.json.sigs"}, false},
 		{"Install the switch", []string{"bundle.json", "bundle.json.sigs", "policy.json", "policy.json.sigs", "previous.jsonl"}, true},
+		// The log-key rotation's install (03-13b).
+		{"Rotating the log key", []string{"bundle.json", "bundle.json.sigs", "policy.json", "policy.json.sigs", "previous.jsonl"}, true},
 	} {
 		t.Run(strings.ReplaceAll(strings.ToLower(c.section), " ", "_"), func(t *testing.T) {
 			var blocks [][]string
@@ -2647,5 +2664,171 @@ func TestCARotationBackendSteps(t *testing.T) {
 		holds(t, `signer-install.md "Snapshot restore: check the clock first"`, restore, []string{
 			"but only once this restore has run to its end", "The same holds for a `<role>-g<N>.tpmkey` and `.auth` pair",
 		})
+	})
+}
+
+// TestLogKeyRotationRunbook (03-13b): ca-rotation.md "Rotating the log key"
+// takes and verifies a new export first, the install's anchor, prepares,
+// reads both key lines at the ceremony, installs with --previous, keeps the
+// export taken after the seal off the box as the next --previous, names
+// each refusal with whether the bundle stays usable, is burned or the
+// operator stops, advises against a CA
+// change in the same successor, says that the old key must open, that a
+// change is undone by nothing but a new prepare and ceremony and that a lost
+// log key in force has no way out, says how the auditor reads the
+// checkpoint signed by: line and that export-log carries every seal, and
+// stops a recovery across the change before it is applied (03-13d).
+// signer-install.md names the log-key change's refusals with what the
+// operator does, its prepare section no longer says that nothing installs
+// a prepared log generation, and the transcript template carries the
+// log-key row (pinned in successorSigningSections). Each row is one
+// sentence or refusal name.
+func TestLogKeyRotationRunbook(t *testing.T) {
+	read := func(t *testing.T, file string) string {
+		t.Helper()
+		return string(readTestFile(t, filepath.Join("..", "..", "docs", "runbooks", file)))
+	}
+	ca := &signingSection{id: "log_rotation", file: "ca-rotation.md", section: "Rotating the log key"}
+	si := &signingSection{id: "log_key_change", file: "signer-install.md", section: "Install a successor bundle: stop, install, start",
+		start: "### Install a log-key change"}
+	prep := &signingSection{id: "prepare", file: "signer-install.md", section: "Prepare a CA key generation"}
+	ci := &signingSection{id: "ci", file: "ca-rotation.md", section: "Run in CI"}
+	for _, r := range []struct {
+		name string
+		e    *signingSection
+		want string
+	}{
+		// ca-rotation.md, the procedure.
+		{"seal_by_old_key", ca, "The old key seals the history it signed: the checkpoint that first covers the successor's install entry, the seal, is the old key's."},
+		{"handover_same_transaction", ca, "In the same transaction the new key writes its `log_key_handover` entry and signs every checkpoint from then on."},
+		{"no_combined_ca_change", ca, "Do not combine a log-key rotation with a CA change in one successor, even where `root sign` would build it"},
+		{"old_key_must_open", ca, "The install opens the log key in force to sign the seal and refuses `bundle_key_unavailable`, writing nothing, when it does not open."},
+		{"lost_log_key_no_way_out", ca, "There is no way out of a lost log key in force in this version: such a signer cannot serve either. Stop and escalate; that case is 03-13d's."},
+		{"no_way_back", ca, "An installed change is never undone: the only way to another log key is a new prepare and a new ceremony."},
+		{"export_first", ca, "Take a new export now, before the prepare, whatever the medium already holds."},
+		{"export_anchor", ca, "so it anchors the log from this step to the install: a rewrite of the signer's database in between is refused there."},
+		{"export_nothing_before", ca, "without one, nothing vouches for the log before step 1."},
+		{"export_previous_check", ca, "verify that the new export extends it. This is the check that catches a rewrite before this step"},
+		{"export_no_anchor_at_install", ca, "The rule against a fresh export is the install's: an export taken at or after the install attempt, or rebuilt from files on the signer box, comes from the very database the install is meant to check, so it always extends itself and is no anchor."},
+		{"prepare_role_log", ca, "with `--role log` and `--out` naming a new file `log-g<N>.json` in `incoming`, `<N>` the generation it prepares"},
+		{"prepare_higher_generation", ca, "prepare always makes the generation above the highest one stored for the role, also after a burned bundle, whose generation stays stored unused"},
+		{"prepare_out_refuses", ca, "`--out` refuses a file that exists (`exists; name a new prepare file`) and records nothing, so name the new generation's file."},
+		{"prepare_read_aloud", ca, "writes it in the transcript's `Log key rotation` row as the new log key fingerprint as read from the signer console"},
+		{"prepare_newest_generation", ca, "If more than one log generation is prepared, the ceremony must use the prepare file of the newest one, and the fingerprint read from the signer console at that prepare is what ties the file to it."},
+		{"install_log_line", ca, "`install-bundle` prints `installed bundle version <N>`, and its `log` line names the new key and its origin."},
+		{"install_one_transaction", ca, "The install writes the bundle, its install entry sealed by the old key and the new key's handover entry in one transaction: either all of it or nothing."},
+		{"refusal_previous_required", ca, "`install_previous_required`: no `--previous`. The bundle is not burned: run the block again with the export of step 1."},
+		{"refusal_previous_invalid", ca, "`install_previous_invalid`: the file's last line is not a checkpoint of this log, or it does not verify under the log key that the size rule picks for its size"},
+		{"refusal_previous_invalid_action", ca, "The bundle is not burned: run the block again with the export of step 1 itself, the file on the medium. If that file is the one refused, stop and escalate"},
+		{"refusal_previous_not_extended", ca, "`install_previous_not_extended`: this log does not extend the export; the database was restored or changed after it. Stop, do not start the signer, keep the bundle, and follow the restore section of signer-install.md"},
+		{"refusal_bundle_key_unavailable", ca, "`bundle_key_unavailable`: the log key in force does not open. There is no way out in this version (above)."},
+		{"refusal_bundle_key_unavailable_previous", ca, "The same name inside `install_previous_invalid` means that the size rule gives the file's checkpoint to an earlier log key, which does not open: the file is not the export of step 1; use that one."},
+		{"refusal_log_key_not_newer", ca, "`log_key_not_newer`, from the install (its message says `bundle refused` and names the change): the successor names a log key that is no stored log generation above the one in force, or one stored with another algorithm or custody (a key prepared on another signer, which this one does not store, or an earlier generation). The bundle is burned."},
+		{"refusal_rotated_key_unavailable", ca, "`rotated_key_unavailable`: the new log key does not open, or its checkpoint of the handover does not verify under the key the bundle names. Nothing is written: a key that does not open is refused before the transaction starts, and a checkpoint that does not verify rolls the transaction back. The bundle is burned"},
+		{"refusal_walk", ca, "`log_ends_at_seal`, `logged_bundles_not_chained`, and `log_key_not_newer` from the walk (its message says `log state mismatch` and names a leaf): the database was rewritten or cut before this install. Stop: the signer refuses to start on such a log too."},
+		{"refusal_walk_action", ca, "Keep the bundle and the state directory as they are and do what signer-install.md \"Install a log-key change\" says for these."},
+		{"refusal_usable", ca, "A missing or wrong `--previous` leaves the bundle usable."},
+		{"refusal_burned", ca, "A burned bundle, from `log_key_not_newer` at the install or `rotated_key_unavailable`, is handled as in \"Install the switch\": destroy every copy of it, prepare again (step 2, the next generation) and repeat the ceremony from a fresh output directory."},
+		{"refusal_restart", ca, "On any refusal except `install_previous_not_extended`, `bundle_key_unavailable` for the key in force and the three refusals of the walk, start the signer again on the bundle in force, so that issuance is not left down; it signs with the old log key, which the refusal left in force"},
+		{"export_after_seal", ca, "That copy, taken after the seal, stays off the box for good: it is the `--previous` of the next install."},
+		{"export_keep_step1", ca, "Keep the export of step 1 as well."},
+		{"export_after_seal_signed_by", ca, "its `checkpoint signed by:` line names the new log key as the log key of the trust bundle in force"},
+		{"auditor_ends_at_change", ca, "An export that ends at the change is vouched for by the old key alone, and the line says so"},
+		{"auditor_later_export", ca, "a later one by the new key (`the log key of the trust bundle in force`)"},
+		{"auditor_cut_copy_or_fork", ca, "export-log reads the database as it is and writes whatever it holds. An honest signer's database never rests at a change, because the install commits the new key's handover entry in the same transaction, so an export that ends at a change is a cut copy, a fork, or comes from a database no honest signer wrote: escalate."},
+		{"every_seal_carried", ca, "export-log carries every change's seal on its checkpoint line (`seals`), and audit verify demands each one (`log_key_change_unsealed`); no seal is ever removed from the signer's database."},
+		{"walk_refusals", ca, "refuses to start (`log_ends_at_seal`, `logged_bundles_not_chained`)"},
+		{"recover_stops", ca, "do not apply that request to a signer that holds the trust bundle from before the change: stop, that is the lost-bundle case of 03-13d."},
+		{"run_in_ci", ci, "`TestLogKeyRotation` (the same job) rotates the log key on a running signer"},
+		{"run_in_ci_recover", ci, "`TestRevokeRecoverLogRotation` prepares a recovery across the change and refuses a fork across it."},
+		// signer-install.md, the prepare section and the refusals.
+		{"prepare_points_at_procedure", prep, "The root ceremony reads its prepare file with `keyroster root sign --log-rotate`, and the install of that successor makes the new key the log key"},
+		{"si_bundle_key_unavailable", si, "`bundle_key_unavailable`: at the install, the log key in force does not open in the backend, so the seal cannot be signed"},
+		{"si_bundle_key_unavailable_escalate", si, "For the log key in force there is no way out in this version: the signer can neither seal a change nor serve."},
+		{"si_bundle_key_unavailable_previous", si, "Inside `install_previous_invalid`, the same name means that the earlier log key an export from before an earlier change needs does not open"},
+		{"si_rotated_key_unavailable", si, "`rotated_key_unavailable`: the new log key does not open, or its checkpoint of the handover entry does not verify under the key the bundle names"},
+		{"si_rotated_key_nothing_written", si, "nothing was written: a key that does not open is refused before the transaction starts, and a checkpoint that does not verify rolls it back."},
+		{"si_log_key_not_newer_install", si, "`log_key_not_newer`, at the install: the successor names a log key that is no stored log generation above the one in force"},
+		{"si_log_ends_at_seal", si, "`log_ends_at_seal`: the latest checkpoint is the seal of a log-key change, which the install never leaves behind"},
+		{"si_logged_bundles_not_chained", si, "`logged_bundles_not_chained`: the trust bundles the log records are not a chain"},
+		{"si_log_key_not_newer_walk", si, "`log_key_not_newer`, in a walk: a logged bundle changes the log key to no higher log generation logged before it."},
+		{"si_rewrite_keep_compare_restore", si, "Each of these three means that the database was rewritten or cut. Stop, do not edit `signer.db`, and keep the database as it is"},
+		{"si_rewrite_compare", si, "Compare its audit log with the newest export kept off the box"},
+		{"si_restore_after_change", si, "then restore from a backup taken after that export and after the install of the last log-key change, as the restore section below says."},
+		{"si_restore_before_change", si, "A restore of a backup from before a log-key change is not covered in this version: stop and escalate (03-13d)."},
+		{"si_walk_message", si, "Their `log_key_not_newer` says `log state mismatch` and names a leaf; the install's says `bundle refused`."},
+		{"si_rewrite_no_way_out", si, "There is no other way out of these in this version; what a restore cannot repair is 03-13d's."},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			win, err := sectionWindow(read(t, r.e.file), r.e)
+			if err != nil {
+				t.Fatalf("%s %s: %v", r.e.file, r.e.id, err)
+			}
+			if !strings.Contains(normalizeSpace(win), r.want) {
+				t.Errorf("%s (%q) lacks %q", r.e.file, "## "+r.e.section, r.want)
+			}
+		})
+	}
+	t.Run("prepare_no_longer_installed_by_nothing", func(t *testing.T) {
+		win, err := sectionWindow(read(t, prep.file), prep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, gone := range []string{"is installed by nothing", "arrive with later parts of 03-13b", "That is as far as a log-key rotation goes today"} {
+			if strings.Contains(normalizeSpace(win), gone) {
+				t.Errorf(`signer-install.md "Prepare a CA key generation" still says %q`, gone)
+			}
+		}
+	})
+	// The fix round of S8: sentences that gave the operator the opposite
+	// instruction, or claimed what the code does not do, are gone.
+	t.Run("corrected_sentences_gone", func(t *testing.T) {
+		for _, g := range []struct {
+			e    *signingSection
+			gone string
+		}{
+			{ca, "If there is none, take one now"},
+			{ca, "export-log never writes an export that ends at a change"},
+			{ca, "a generation in force or replaced"},
+			{ca, "the transaction was rolled back"},
+			{ca, "naming `log-g2.json` in `incoming`"},
+			{si, "the transaction was rolled back and nothing was written"},
+		} {
+			win, err := sectionWindow(read(t, g.e.file), g.e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(normalizeSpace(win), g.gone) {
+				t.Errorf("%s (%q) still says %q", g.e.file, "## "+g.e.section, g.gone)
+			}
+		}
+	})
+	// The restore warning of signer-install.md, a blockquote: a restore
+	// brings back the CA and log keys of the older bundle, and a restore
+	// from before a log-key change is not covered (03-13d).
+	t.Run("restore_warning_keys", func(t *testing.T) {
+		rw := &signingSection{id: "restore_warning", file: "signer-install.md", section: "Snapshot restore: check the clock first",
+			start: "### A restore brings back the older trust bundle, policy and directory"}
+		win, err := sectionWindow(read(t, rw.file), rw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(win, "\n")
+		for i, l := range lines {
+			lines[i] = strings.TrimPrefix(strings.TrimLeft(l, " "), ">")
+		}
+		flat := normalizeSpace(strings.Join(lines, "\n"))
+		for _, want := range []string{
+			"The keys come back with that bundle too. A restore from before a CA switch makes the old CA key the active key again (\"Restore from before the last switch\" below).",
+			"A restore from before a log-key change makes the old log key the log key in force again, because it stays in the backend: nothing removes an earlier log key in this version. That restore is not covered in this version: stop and escalate (03-13d).",
+			"The ops key does not change in this version, so a restore cannot roll it back.",
+		} {
+			if !strings.Contains(flat, want) {
+				t.Errorf("signer-install.md restore warning lacks %q", want)
+			}
+		}
+		if strings.Contains(flat, "cannot be rolled back this way") {
+			t.Error("signer-install.md restore warning still says the keys cannot be rolled back this way")
+		}
 	})
 }

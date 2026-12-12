@@ -814,7 +814,7 @@ Verifies a root-signed trust bundle and policy and installs them. Reads `FILE`, 
 | `--policy` | string | empty | policy.json (required); its signatures are read from FILE.sigs |
 | `--pin` | string, repeatable | none | SHA256 fingerprint of a root key, obtained out of band (repeatable; genesis only: the bundle's root set must be exactly the pinned set) |
 | `--backend-opt` | string, repeatable | none | override a backend option stored by ca-init, key=value (repeatable) |
-| `--previous` | string | empty | an export-log file of this log kept off the box; its last line, the signed checkpoint, must be extended by the log (required for a CA switch) |
+| `--previous` | string | empty | an export-log file of this log kept off the box; its last line, the signed checkpoint, must be extended by the log (required for a CA switch and for a log-key change) |
 
 ### recover-revocations
 
