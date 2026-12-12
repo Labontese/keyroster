@@ -3,8 +3,8 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Linux Agent and Revocation
 status: executing
-stopped_at: "03-13b-PLAN.md slices S1, S2, S4, S3, S6a, S6h and S6b of 10 done (the chain rule for the log and ops keys; the log and ops lines of the ceremony output; the signer's log and ops keys from the bundle in force; audit verify across log-key changes, with each change's seal and the checkpoint's signer; the signer's start, install, prepare, doctor and --previous reader across log-key changes, every signer walk reading the logged bundles as a chain and refusing a log resting at a seal, and export-log's seals; leaf kind 17, log_key_handover, in tlog and audit verify; install-bundle installing a log-key change, sealed by the old key and taken over by the new one in one transaction)"
-last_updated: "2026-12-12T02:21:50.000Z"
+stopped_at: "03-13b-PLAN.md slices S1, S2, S4, S3, S6a, S6h, S6b and S5 of 10 done (the chain rule for the log and ops keys; the log and ops lines of the ceremony output; the signer's log and ops keys from the bundle in force; audit verify across log-key changes, with each change's seal and the checkpoint's signer; the signer's start, install, prepare, doctor and --previous reader across log-key changes, every signer walk reading the logged bundles as a chain and refusing a log resting at a seal, and export-log's seals; leaf kind 17, log_key_handover, in tlog and audit verify; install-bundle installing a log-key change, sealed by the old key and taken over by the new one in one transaction; ca-rotate prepare --role log)"
+last_updated: "2026-12-12T07:29:38.000Z"
 last_activity: 2026-10-24
 last_activity_desc: Phase 03 execution started
 state_head: cd1c98795c963feba8894048b12d113b32caecb8

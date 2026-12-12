@@ -758,12 +758,12 @@ runuser -u keyroster-signer -- \
   keyroster-signer ca-rotate retire-key --state-dir DIR --role ROLE [--backend-opt K=V]...
 ```
 
-`prepare` records the next CA key generation of a role and writes the prepare file that a later root ceremony reads. It refuses an existing `--out`. `retire-key` removes the draining CA keys of a role after a CA switch, with the signer stopped, and prints one line per draining generation. It exits 0 only when no draining key of the role is held.
+`prepare` records the next key generation of a CA role (user, host or machine) or of the log key (role log) and writes the prepare file that a later root ceremony reads. It refuses an existing `--out`, and refuses role ops with `rotation_role_not_supported` (the ops key rotates in 03-13c). `retire-key` removes the draining CA keys of a role after a CA switch, with the signer stopped, and prints one line per draining generation. It exits 0 only when no draining key of the role is held. It takes the CA roles only: role log or ops is refused with `rotation_role_not_supported` (removing an earlier log key is 03-13d's).
 
 | Flag | Command | Type | Default | Help |
 |---|---|---|---|---|
 | `--state-dir` | both | string | empty | state directory initialised by ca-init (required) |
-| `--role` | prepare | string | empty | the CA role to prepare a generation for: user, host or machine (required) |
+| `--role` | prepare | string | empty | the role to prepare a key generation for: user, host or machine (a CA key), or log (the log key) (required) |
 | `--role` | retire-key | string | empty | the CA role whose draining keys to remove: user, host or machine (required) |
 | `--key` | prepare | string | empty | SHA256:... selects the new key in the backend (agent; software and tpm: a key file you placed; piv refuses it); without it the backend creates one (software, tpm, piv) |
 | `--out` | prepare | string | empty | the prepare file for the root ceremony; must not exist (required) |
