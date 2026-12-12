@@ -1163,8 +1163,11 @@ prints `role log generation 2 <fingerprint> <alg> <custody>` on the
 signer console. Read the fingerprint aloud to the second person, who
 did not run prepare and writes it in the transcript's `Log key rotation`
 row as the new log key fingerprint as read from the signer console.
-Nobody copies it from a file. Read the prepare file onto
-the medium as the signer's user:
+Nobody copies it from a file. If more than one log generation is
+prepared, the ceremony must use the prepare file of the newest one, and
+the fingerprint read from the signer console at that prepare is what
+ties the file to it. Read the prepare file onto the medium as the
+signer's user:
 
 ```
 S=/var/lib/keyroster-signer
