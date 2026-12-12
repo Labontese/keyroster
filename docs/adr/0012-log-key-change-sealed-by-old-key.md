@@ -35,7 +35,7 @@ A checkpoint is signed by the log key, and the key defines the log's origin. Unt
 
 ## Built today
 
-The install of a log-key change, `audit verify` across it, the signer's walks, the seals in `export-log` and leaf kind 17 are built, and the successor builder accepts a new log key. `ca-rotate prepare` still refuses the log role, `root sign` has no `--log-rotate` flag, and there is no end-to-end test or runbook procedure. So no operator can run a log-key rotation end to end yet.
+The install of a log-key change, `audit verify` across it, the signer's walks, the seals in `export-log` and leaf kind 17 are built, and the successor builder accepts a new log key. `ca-rotate prepare --role log` records the next log generation. But `root sign` has no `--log-rotate` flag, and there is no end-to-end test or runbook procedure. So no operator can run a log-key rotation end to end yet.
 
 ## Sources
 

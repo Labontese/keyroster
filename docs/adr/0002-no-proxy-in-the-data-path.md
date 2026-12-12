@@ -31,7 +31,7 @@ Access platforms such as Teleport put a gateway or a custom sshd between users a
 
 ## Built today
 
-No keyroster component relays SSH traffic. The end-to-end suites against real sshd run in CI (see the required checks in CONTRIBUTING). Only Linux hosts have an agent. Windows, macOS and BSD agents are not built, and neither is the login-level audit by log correlation (login reconciliation, Phase 5).
+No keyroster component relays SSH traffic. The only SSH connection keyroster opens is the agent's probe self-test, over loopback on the host it runs on. The end-to-end suites against real sshd run in CI (see the required checks in CONTRIBUTING). Only Linux hosts have an agent. Windows, macOS and BSD agents are not built, and neither is the login-level audit by log correlation (login reconciliation, Phase 5).
 
 ## Sources
 
@@ -40,4 +40,5 @@ No keyroster component relays SSH traffic. The end-to-end suites against real ss
 - [.planning/research/PITFALLS.md](../../.planning/research/PITFALLS.md): pitfall 9
 - [.planning/ROADMAP.md](../../.planning/ROADMAP.md): Phase 5 (other platforms)
 - [README.md](../../README.md), [CONTRIBUTING.md](../../CONTRIBUTING.md): the OpenSSH versions in CI
+- [docs/cli-reference.md](../cli-reference.md): the agent's self-test over loopback
 - [docs/runbooks/enroll-user.md](../runbooks/enroll-user.md): the client's known-hosts file and `RevokedHostKeys`
