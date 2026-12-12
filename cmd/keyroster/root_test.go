@@ -2507,3 +2507,143 @@ func TestRootSignSwitchFlags(t *testing.T) {
 		both(t, rs, tv, want)
 	})
 }
+
+// TestRootSignLogRotate (03-13b): root sign --log-rotate on the golden
+// fixture, whose roots are agent keys. The flag takes the log prepare file
+// that keyroster-signer ca-rotate prepare --role log writes, with the key's
+// fingerprint as read from the signer console. A usage refusal is exit 2,
+// a wrong fingerprint or a prepare file of another role exit 1, each before
+// anything is written; the flag combines with the CA flags.
+func TestRootSignLogRotate(t *testing.T) {
+	// refused runs root sign with a wrong confirmation, so that a check
+	// that let the flags through would stop at the prompt with exit 1,
+	// after prepareBundle wrote the out-dir.
+	refused := func(t *testing.T, f *goldenFixture, code int, want string, extra ...string) {
+		t.Helper()
+		out := filepath.Join(f.dir, "out-refused")
+		got, _, stderr := f.rootSign(t, out, f.fpA, "00000000", extra...)
+		if got != code || !strings.Contains(stderr, want) {
+			t.Fatalf("root sign %q: exit %d, stderr %q; want exit %d and %q", extra, got, stderr, code, want)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("%s exists after a refusal (stat error %v)", out, err)
+		}
+	}
+	fixture := func(t *testing.T) *goldenFixture {
+		t.Helper()
+		f := newGoldenFixture(t)
+		setCeremonyNow(t, "2026-10-06T00:00:00Z")
+		return f
+	}
+
+	t.Run("log_rotate_fingerprint_mismatch", func(t *testing.T) {
+		f := fixture(t)
+		file, fp := f.caPrepareFile(t, "log", 2, 50)
+		_, other := f.caPrepareFile(t, "log", 3, 51)
+		refused(t, f, 1, "log_rotate_fingerprint_mismatch: --log-rotate-fingerprint "+other+" is not the key of "+file+" ("+fp+"); nothing was written or signed",
+			"--log-rotate", file, "--log-rotate-fingerprint", other)
+	})
+	t.Run("log_rotate_needs_fingerprint", func(t *testing.T) {
+		f := fixture(t)
+		file, _ := f.caPrepareFile(t, "log", 2, 50)
+		refused(t, f, 2, "root sign: --log-rotate needs --log-rotate-fingerprint SHA256:...\n", "--log-rotate", file)
+	})
+	t.Run("log_rotate_fingerprint_without_file", func(t *testing.T) {
+		f := fixture(t)
+		_, fp := f.caPrepareFile(t, "log", 2, 50)
+		refused(t, f, 2, "root sign: --log-rotate-fingerprint needs --log-rotate FILE\n", "--log-rotate-fingerprint", fp)
+	})
+	t.Run("log_rotate_needs_prev", func(t *testing.T) {
+		// A genesis argument set that is otherwise complete, so the
+		// generic required-flags check cannot be what refuses it; each of
+		// the two flags alone and both together.
+		f := fixture(t)
+		file, fp := f.caPrepareFile(t, "log", 2, 50)
+		for i, flagArgs := range [][]string{{"--log-rotate", file, "--log-rotate-fingerprint", fp}, {"--log-rotate", file}, {"--log-rotate-fingerprint", fp}} {
+			out := filepath.Join(f.dir, "out-genesis-"+strconv.Itoa(i))
+			code, _, stderr := run(t, append([]string{"root", "sign", "--ca-pubkeys", f.caPubkeys, "--policy", filepath.Join(f.prev, "policy.json"), "--roots", f.roots,
+				"--threshold", "2", "--out-dir", out, "--agent-key", f.fpA, "--confirm", "00000000"}, flagArgs...)...)
+			if code != 2 || !strings.Contains(stderr, "root sign: --log-rotate and --log-rotate-fingerprint need --prev\n") {
+				t.Fatalf("%q without --prev: exit %d, stderr %q", flagArgs, code, stderr)
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Fatalf("%s exists after a refusal (stat error %v)", out, err)
+			}
+		}
+	})
+	t.Run("log_rotate_file_of_ca_role_refused", func(t *testing.T) {
+		// The right fingerprint, so the role is what refuses the file.
+		f := fixture(t)
+		for i, role := range []string{"user", "host", "machine"} {
+			file, fp := f.caPrepareFile(t, role, 2, byte(50+i))
+			refused(t, f, 1, "--log-rotate "+file+": "+file+`: the prepare file names role "`+role+`", a CA role: give it to --ca-next or --ca-emergency, not --log-rotate; nothing was written or signed`,
+				"--log-rotate", file, "--log-rotate-fingerprint", fp)
+		}
+	})
+	t.Run("log_rotate_file_of_ops_role_refused", func(t *testing.T) {
+		f := fixture(t)
+		file, fp := f.caPrepareFile(t, "ops", 2, 50)
+		refused(t, f, 1, "--log-rotate "+file+": "+file+`: the prepare file names role "ops": an ops-key rotation is not supported yet (03-13c); nothing was written or signed`,
+			"--log-rotate", file, "--log-rotate-fingerprint", fp)
+	})
+	t.Run("log_rotate_with_ca_next_ok", func(t *testing.T) {
+		// One ceremony adds the user CA generation 2 as next and replaces
+		// the log key. A co-signer who leaves out the log flags builds
+		// another bundle and is refused, with nothing signed.
+		f := fixture(t)
+		prev, err := trust.ParseBundle(readTestFile(t, filepath.Join(f.prev, "bundle.json")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldLog, err := trust.ParseKey(prev.Log.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userFile, userFP := f.caPrepareFile(t, "user", 2, 41)
+		logFile, logFP := f.caPrepareFile(t, "log", 2, 50)
+		ca := []string{"--ca-next", "user=" + userFile, "--ca-next-fingerprint", "user=" + userFP}
+		lr := append(slices.Clone(ca), "--log-rotate", logFile, "--log-rotate-fingerprint", logFP)
+		pol, out := filepath.Join(f.prev, "policy.json"), filepath.Join(f.dir, "out")
+		rs := f.display(t, pol, out, f.fpA, lr...)
+		f.signWith(t, pol, out, f.fpA, lr...)
+		sigs := func() []byte {
+			return append(readTestFile(t, filepath.Join(out, "bundle.json.sigs")), readTestFile(t, filepath.Join(out, "policy.json.sigs"))...)
+		}
+		before := sigs()
+		confirm := fileSHA256(t, filepath.Join(out, "bundle.json"))[:8]
+		if code, _, stderr := f.rootSign(t, out, f.fpB, confirm, ca...); code != 1 || !strings.Contains(stderr, "refusing to sign a different bundle") {
+			t.Fatalf("a co-signer without the log flags: exit %d, stderr %q", code, stderr)
+		}
+		if !bytes.Equal(sigs(), before) {
+			t.Fatal("a refused co-signer wrote a signature")
+		}
+		f.signWith(t, pol, out, f.fpB, lr...)
+		tv := f.verifyPrev(t, out)
+		logPub, err := trust.ParseKey(seedPub(t, 50))
+		if err != nil {
+			t.Fatal(err)
+		}
+		origin := trust.LogOrigin(logPub)
+		for _, want := range []string{
+			"CA user gen 2 " + userFP + ": none -> next\n",
+			"Log key change: CHANGED " + ssh.FingerprintSHA256(oldLog) + " -> " + logFP + ", new origin " + origin + "\n",
+			"Ops key change: unchanged\n",
+		} {
+			for what, got := range map[string]string{"root sign": rs, "trust verify --prev": tv} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("%s lacks %q:\n%s", what, want, got)
+				}
+			}
+		}
+		b, err := trust.ParseBundle(readTestFile(t, filepath.Join(out, "bundle.json")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := (trust.LogEntry{Key: seedPub(t, 50), Alg: ssh.KeyAlgoED25519, Custody: "software", Origin: origin}); b.Log != want {
+			t.Fatalf("the successor's log entry %+v, want %+v", b.Log, want)
+		}
+		if b.OpsKey != prev.OpsKey {
+			t.Fatalf("the successor's ops key %+v, want the one in force %+v", b.OpsKey, prev.OpsKey)
+		}
+	})
+}

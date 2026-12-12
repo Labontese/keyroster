@@ -5,12 +5,12 @@ subsystem: trust
 tags: [log-key-rotation, chain-rule, key-rotation, signer, audit]
 status: in-progress
 requires: [03-13]
-provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint), install-bundle's log-key change (checkLogKeyChange, openRotatedKey, appendHandoverLocked; log_key_not_newer and rotated_key_unavailable at install), prepareGeneration's checkGenerationRole taking role log, doctor's replaced state, PrepareGeneration and ca-rotate prepare taking role log (checkGenerationRole; retire-key keeps checkRotationRole, CA roles only)]
+provides: [checkOnlineKeyTransitions in the chain rule for the ops and log entries, SuccessorOptions.LogRotate in BuildSuccessor, LogKeyLine and OpsKeyLine in the successor ceremony output, the signer's ops and log keys resolved from the stored generations of the bundle in force (keyInForce, openOnlineKey, LogKeyInForce), audit verify across log-key changes (logKeysBySize, the size rule; checkSeals, each change's seal on the checkpoint line; generationRegistry.logChange, the generation rule; Report.CheckpointKey and Report.EndsAtChange, and audit verify's checkpoint signed by line), the signer's log walks across log-key changes (logKeysBySize in every walk; the chain rule, loggedInstalls.chain, logged_bundles_not_chained and log_key_not_newer, in the start, install, prepare, retire-key, CheckLog, LogDrain and CheckTrust walks; log_ends_at_seal, checkLatest; verifierAt and openPrevious for a --previous, an earlier key opened through the backend, else bundle_key_unavailable), export-log's seals (audit.SealSource, signerdb.DB.ReadLogWithCheckpoints), the --previous reader accepting well-formed seals, leaf kind 17 log_key_handover (tlog.KindLogKeyHandover, tlog.LogKeyHandoverBody; audit verify's checkHandover and log_key_handover_invalid; export's handover_bundle_version, old_log_key_fingerprint and new_log_key_fingerprint), install-bundle's log-key change (checkLogKeyChange, openRotatedKey, appendHandoverLocked; log_key_not_newer and rotated_key_unavailable at install), prepareGeneration's checkGenerationRole taking role log, doctor's replaced state, PrepareGeneration and ca-rotate prepare taking role log (checkGenerationRole; retire-key keeps checkRotationRole, CA roles only), root sign --log-rotate and --log-rotate-fingerprint (parseLogRotateFile and readLogRotateFile beside the CA reader on the shared parsePrepareFile and readPrepareFile; log_rotate_fingerprint_mismatch)]
 affects: [03-13c, 03-13d]
 requirements-completed: []
 actuals:
-  tasks: 8         # S1, S2, S4, S3, S6a, S6h, S6b and S5 of 10
-  commits: 14      # git rev-list --count 4baf21e..HEAD on the S5 branch with this record: S1, S2, S4, S3, S6a, S6h and S6b as merged, the toolchain pin (#138), the docs change (#142), S5's RED, GREEN, record, further tests and this record's update
+  tasks: 9         # S1, S2, S4, S3, S6a, S6h, S6b, S5 and S7 of 10
+  commits: 13      # git rev-list --count 4baf21e..HEAD on the S7 branch with this record: S1, S2, S4, S3, S6a, S6h, S6b and S5 as merged, the toolchain pin (#138), the docs change (#142), S7's RED, GREEN and record
 plan_head_before: 4baf21e5be6ec7d69afc6f46571ead6e6a5c0162
 ---
 
@@ -1216,3 +1216,116 @@ TestRetireKey):
 Changed lines (committed, against `b8a6e98`, before this record): 7 files, 281 insertions,
 29 deletions; of them code 36 and 23, tests 242 and 5, the runbook 3 and 1. 4431f01 adds
 tests 57 and 2. go.mod and go.sum are unchanged.
+
+## S7: keyroster root sign --log-rotate
+
+Base: `f301cc02ec38e7bf99c1f8ec3b6627f3c2980b8b` (origin/main, PR #144, which holds S1, S2,
+S4, S3, S6a, S6h, S6b and S5). Branch `p03/13b-s7-log-rotate`. Commits: RED c99da47, GREEN
+7d19b12, then this record.
+
+**What changed.**
+- **The flags** (cmd/keyroster/root.go). `--log-rotate FILE` takes the log key's prepare
+  file, which `keyroster-signer ca-rotate prepare --role log` writes (S5), and
+  `--log-rotate-fingerprint SHA256:...` that key's fingerprint as read from the signer
+  console. The file's key, algorithm and custody go to the builder's log field
+  (`SuccessorOptions.LogRotate`, S1), which derives the origin; the chain rule refuses a key
+  the bundle in force holds.
+- **The usage refusals**, exit 2, before any file is read: either flag without `--prev`
+  (`--log-rotate and --log-rotate-fingerprint need --prev`, a line of its own beside the CA
+  flags' one), the file without its fingerprint, the fingerprint without its file.
+- **The file**, read in the successor branch beside the CA flags' files, before the bundle in
+  force is read and before anything is written or signed: a file the reader refuses is exit 1;
+  a fingerprint that is not the file's key is `log_rotate_fingerprint_mismatch` (exit 1),
+  naming the flag's value, the file and the fingerprint of the file's key.
+- **The roles** (cmd/keyroster/canext.go). The strict reading of a prepare file (size,
+  canonical JSON, generation at least 2, a canonical key of type alg, a custody) is now
+  `parsePrepareFile` and `readPrepareFile`, shared by the CA reader and the new log reader;
+  each passes its own role check, run where the CA reader checked the role before.
+  `parseLogRotateFile` takes role log only: a CA role's file is refused naming its role and
+  `--ca-next` or `--ca-emergency`, an ops file naming 03-13c, any other role naming log.
+  `parseCANextFile` keeps the CA roles only, with the same checks and texts as before.
+- **Combined ceremonies.** The flag combines with the CA flags; advising one role per ceremony
+  is the runbook's (S8).
+- **The output.** No new line: S2's `Log key change: ` line shows `CHANGED` with the old and new
+  fingerprints and the new origin, and the ops line `Ops key change: unchanged`. Two goldens
+  are added and none changed.
+- docs/cli-reference.md: the usage line, the two flags with their help text, and one sentence
+  naming `log_rotate_fingerprint_mismatch`.
+
+**Tests.**
+- TestRootSignLogRotate (new, cmd/keyroster/root_test.go), on the golden fixture (agent
+  roots). Each refusal runs with a wrong confirmation, so that a refusal that did not happen
+  would stop at the prompt after the out-dir was written:
+  - `log_rotate_fingerprint_mismatch`: exit 1, the whole refusal text, the out-dir absent.
+  - `log_rotate_needs_fingerprint`, `log_rotate_fingerprint_without_file`: exit 2 with their
+    texts, the out-dir absent.
+  - `log_rotate_needs_prev`: an otherwise complete genesis argument set with both flags, with
+    the file alone and with the fingerprint alone: exit 2 with the needs-`--prev` text,
+    nothing written.
+  - `log_rotate_file_of_ca_role_refused` (user, host and machine files, each with its right
+    fingerprint) and `log_rotate_file_of_ops_role_refused`: exit 1 with the role's text, the
+    out-dir absent.
+  - `log_rotate_with_ca_next_ok`: `--ca-next user` and `--log-rotate` in one ceremony. Root A
+    signs; root B without the log flags is refused (`refusing to sign a different bundle`) and
+    writes no signature; root B with them signs; trust verify `--prev` passes. Both outputs
+    hold the CA line, the `CHANGED` log line with the old and new fingerprints and the
+    origin, and the unchanged ops line; the successor's log entry is the file's key, alg,
+    custody and the derived origin, and its ops key the one in force.
+- TestCeremonyGolden/`successor_log_rotate` (new leaves `root_sign` and `trust_verify`): the two
+  new goldens, generated with `-run` on this group only; each leaf also asserts the
+  `Log key change: CHANGED ` line, `Ops key change: unchanged` and `CA entries: unchanged`.
+  Against `successor_unchanged`'s goldens they differ in the log-key change line, the
+  summary's log key line and the bundle hash only.
+- TestCANextParserStaysCAOnly/`log_file_refused` (new, cmd/keyroster/canext_test.go):
+  `parseCANextFile` refuses a log prepare file with its own text.
+
+**RED** (c99da47, run on f301cc0's code). Failing on assertions, none on a build (the tests
+use only helpers that exist at the base; the prepare files are written with `caPrepareFile`,
+which takes any role): the seven TestRootSignLogRotate leaves and
+TestCeremonyGolden/`successor_log_rotate`, each refused with exit 2 `flag provided but not
+defined: -log-rotate` where it wanted another exit code or text.
+TestCANextParserStaysCAOnly/`log_file_refused` passed before the change: it guards behaviour
+that stays, now that the CA reader shares its parsing with the log reader.
+
+**GREEN** (7d19b12, no test changed). Every new leaf and every existing one passes. The plan's
+verify command (vet, gofmt and `go test -race` of cmd/keyroster, then exactly two goldens
+added and no golden of f301cc0 changed) exited 0.
+
+**Mutants** (on 7d19b12, never committed; the sha256 of root.go and canext.go equal to the
+committed files after each):
+1. The fingerprint comparison skipped (root.go, `false && got != want`): killed by
+   `log_rotate_fingerprint_mismatch` (the run reaches the prompt: exit 1 without the refusal
+   text).
+2. A CA role's file accepted by `--log-rotate` (canext.go, the CA-role case returns nil):
+   killed by `log_rotate_file_of_ca_role_refused`.
+3. The CA parser accepting role log (canext.go, `&& role != logRole` on `parseCANextFile`'s
+   role check): killed by TestCANextParserStaysCAOnly/`log_file_refused`.
+
+**UNVERIFIED.**
+- A prepare file written by the signer's own `ca-rotate prepare --role log`, taken through
+  root sign, an install and a restart: the tests write the bytes the signer's writer writes
+  (the CA prepare file's bytes are pinned on both sides; the log file differs only in its
+  role); the run end to end is S8's.
+- The log reader on a link, a directory or an oversize file: it is the CA flags'
+  `readPrepareFile`, whose checks TestReadCANextFile covers through `readCANextFile` only.
+- A log prepare file of generation 1, not canonical, or whose alg is not its key's type,
+  through `--log-rotate`: those shared checks are tested through the CA parser
+  (TestParseCANextFile) only.
+- The builder refusing the log key in force, or another key of the bundle, through
+  `--log-rotate`: tested on the builder (S1, TestBuildSuccessorLogRotate), not through the
+  command.
+
+**Deviations.**
+1. The co-signer refusal (`... does not match <inputs>; refusing to sign a different bundle`)
+   does not name `--log-rotate` and `--log-rotate-fingerprint` among the inputs it lists.
+   Naming them would change the list that three existing assertions pin word for word
+   (`successorInputs` in root_test.go), and every existing test stays unchanged. The refusal
+   itself holds and is tested (`log_rotate_with_ca_next_ok`); a comment at the list says so.
+2. The role refusals are exit 1, as the CA reader's refusal of a file's role is. `--ca-next`'s
+   slip between the flag's role and the file's is exit 2, but `--log-rotate` names no role.
+3. docs/cli-reference.md, this summary, ROADMAP.md and STATE.md are outside the task's file
+   list; the slice's brief puts them in this slice.
+
+Changed lines (committed, against `f301cc0`, before this record): code 2 files, 117
+insertions and 25 deletions; tests 3 files, 179 insertions; goldens 2 new files, 71 lines.
+go.mod and go.sum are unchanged.

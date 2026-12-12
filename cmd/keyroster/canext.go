@@ -12,9 +12,12 @@ import (
 	"github.com/Labontese/keyroster/internal/trust"
 )
 
-// maxCANextFile bounds the prepare file that root sign --ca-next reads
-// (03-12b).
+// maxCANextFile bounds the prepare file that root sign --ca-next,
+// --ca-emergency and --log-rotate read (03-12b, 03-13b).
 const maxCANextFile = 4096
+
+// logRole is the role of the log key's prepare file (03-13b).
+const logRole = "log"
 
 // caNextFile is the prepare file that keyroster-signer ca-rotate prepare
 // writes (cmd/keyroster-signer/rotate.go, prepareFile): untagged strict
@@ -31,63 +34,115 @@ type caNextFile struct {
 // caChangeRoles are the roles root sign's CA flags name.
 var caChangeRoles = []string{trust.RoleUser, trust.RoleHost, trust.RoleMachine}
 
-// parseCANextFile reads a prepare file strictly (03-12b): at most
-// maxCANextFile bytes of canonical JSON (trust.DecodeStrict) with role
-// user, host or machine, generation at least 2, a key in the canonical
-// form trust.FormatKey prints whose type is alg, and a custody. The entry
-// it returns is in state next.
-func parseCANextFile(data []byte) (trust.CAEntry, error) {
+// parsePrepareFile reads a prepare file strictly (03-12b): at most
+// maxCANextFile bytes of canonical JSON (trust.DecodeStrict) with a role
+// checkRole accepts, generation at least 2, a key in the canonical form
+// trust.FormatKey prints whose type is alg, and a custody.
+func parsePrepareFile(data []byte, checkRole func(role string) error) (caNextFile, error) {
 	if len(data) > maxCANextFile {
-		return trust.CAEntry{}, fmt.Errorf("the prepare file is more than %d bytes", maxCANextFile)
+		return caNextFile{}, fmt.Errorf("the prepare file is more than %d bytes", maxCANextFile)
 	}
 	var f caNextFile
 	if err := trust.DecodeStrict(data, &f); err != nil {
-		return trust.CAEntry{}, fmt.Errorf("the prepare file: %w", err)
+		return caNextFile{}, fmt.Errorf("the prepare file: %w", err)
 	}
-	if !slices.Contains(caChangeRoles, f.Role) {
-		return trust.CAEntry{}, fmt.Errorf("the prepare file names role %q, not one of user, host and machine", f.Role)
+	if err := checkRole(f.Role); err != nil {
+		return caNextFile{}, err
 	}
 	if f.Generation < 2 {
-		return trust.CAEntry{}, fmt.Errorf("the prepare file names generation %d; a prepared generation is at least 2", f.Generation)
+		return caNextFile{}, fmt.Errorf("the prepare file names generation %d; a prepared generation is at least 2", f.Generation)
 	}
 	pub, err := trust.ParseKey(f.Key)
 	if err != nil {
-		return trust.CAEntry{}, fmt.Errorf("the prepare file's key: %w", err)
+		return caNextFile{}, fmt.Errorf("the prepare file's key: %w", err)
 	}
 	if f.Alg != pub.Type() {
-		return trust.CAEntry{}, fmt.Errorf("the prepare file's alg %q is not its key's type %s", f.Alg, pub.Type())
+		return caNextFile{}, fmt.Errorf("the prepare file's alg %q is not its key's type %s", f.Alg, pub.Type())
 	}
 	if f.Custody == "" {
-		return trust.CAEntry{}, errors.New("the prepare file names no custody")
+		return caNextFile{}, errors.New("the prepare file names no custody")
+	}
+	return f, nil
+}
+
+// parseCANextFile reads a prepare file of role user, host or machine
+// strictly (parsePrepareFile). The entry it returns is in state next.
+func parseCANextFile(data []byte) (trust.CAEntry, error) {
+	f, err := parsePrepareFile(data, func(role string) error {
+		if !slices.Contains(caChangeRoles, role) {
+			return fmt.Errorf("the prepare file names role %q, not one of user, host and machine", role)
+		}
+		return nil
+	})
+	if err != nil {
+		return trust.CAEntry{}, err
 	}
 	return trust.CAEntry{Role: f.Role, Key: f.Key, Alg: f.Alg, Custody: f.Custody, State: "next", Generation: f.Generation}, nil
 }
 
-// readCANextFile reads the prepare file at path: a regular file, not a
-// link, whose size is checked before it is read, then parseCANextFile.
+// parseLogRotateFile reads the log key's prepare file, which
+// keyroster-signer ca-rotate prepare --role log writes, strictly
+// (parsePrepareFile), and returns the successor's new log key, its
+// algorithm and custody (03-13b). A CA role's file is refused naming the
+// flags that take it, and an ops file naming 03-13c, which rotates the ops
+// key.
+func parseLogRotateFile(data []byte) (trust.KeyEntry, error) {
+	f, err := parsePrepareFile(data, func(role string) error {
+		switch {
+		case role == logRole:
+			return nil
+		case slices.Contains(caChangeRoles, role):
+			return fmt.Errorf("the prepare file names role %q, a CA role: give it to --ca-next or --ca-emergency, not --log-rotate", role)
+		case role == "ops":
+			return fmt.Errorf("the prepare file names role %q: an ops-key rotation is not supported yet (03-13c)", role)
+		default:
+			return fmt.Errorf("the prepare file names role %q, not log", role)
+		}
+	})
+	if err != nil {
+		return trust.KeyEntry{}, err
+	}
+	return trust.KeyEntry{Key: f.Key, Alg: f.Alg, Custody: f.Custody}, nil
+}
+
+// readCANextFile reads the prepare file of a CA role at path
+// (readPrepareFile, parseCANextFile).
 func readCANextFile(path string) (trust.CAEntry, error) {
+	return readPrepareFile(path, parseCANextFile)
+}
+
+// readLogRotateFile reads the log key's prepare file at path
+// (readPrepareFile, parseLogRotateFile; 03-13b).
+func readLogRotateFile(path string) (trust.KeyEntry, error) {
+	return readPrepareFile(path, parseLogRotateFile)
+}
+
+// readPrepareFile reads the prepare file at path: a regular file, not a
+// link, whose size is checked before it is read, then parse.
+func readPrepareFile[T any](path string, parse func([]byte) (T, error)) (T, error) {
+	var zero T
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return trust.CAEntry{}, err
+		return zero, err
 	}
 	if !fi.Mode().IsRegular() {
-		return trust.CAEntry{}, fmt.Errorf("%s is not a regular file", path)
+		return zero, fmt.Errorf("%s is not a regular file", path)
 	}
 	if fi.Size() > maxCANextFile {
-		return trust.CAEntry{}, fmt.Errorf("%s is %d bytes, more than the %d a prepare file can be", path, fi.Size(), maxCANextFile)
+		return zero, fmt.Errorf("%s is %d bytes, more than the %d a prepare file can be", path, fi.Size(), maxCANextFile)
 	}
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the file
 	if err != nil {
-		return trust.CAEntry{}, err
+		return zero, err
 	}
 	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, maxCANextFile+1))
 	if err != nil {
-		return trust.CAEntry{}, err
+		return zero, err
 	}
-	e, err := parseCANextFile(data)
+	e, err := parse(data)
 	if err != nil {
-		return trust.CAEntry{}, fmt.Errorf("%s: %w", path, err)
+		return zero, fmt.Errorf("%s: %w", path, err)
 	}
 	return e, nil
 }

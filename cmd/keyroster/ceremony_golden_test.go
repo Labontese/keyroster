@@ -673,6 +673,32 @@ func TestCeremonyGolden(t *testing.T) {
 		})
 	})
 
+	t.Run("successor_log_rotate", func(t *testing.T) {
+		// The log-key rotation (03-13b): the log prepare file's key (seed
+		// 50, generation 2) becomes the log key; the ops key and the CA
+		// entries stay.
+		f := newGoldenFixture(t)
+		setCeremonyNow(t, "2026-10-06T00:00:00Z")
+		file, fp := f.caPrepareFile(t, "log", 2, 50)
+		rs, tv, _ := f.ceremony(t, "out", "--log-rotate", file, "--log-rotate-fingerprint", fp)
+		lines := func(t *testing.T, got string) {
+			t.Helper()
+			for _, want := range []string{"\nLog key change: CHANGED ", "\nOps key change: unchanged\n", "\nCA entries: unchanged\n"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("the output lacks %q", want)
+				}
+			}
+		}
+		t.Run("root_sign", func(t *testing.T) {
+			checkCeremony(t, kindSuccessorRootSign, "successor_log_rotate.root_sign", rs, true)
+			lines(t, rs)
+		})
+		t.Run("trust_verify", func(t *testing.T) {
+			checkCeremony(t, kindSuccessorTrustVerify, "successor_log_rotate.trust_verify", tv, true)
+			lines(t, tv)
+		})
+	})
+
 	t.Run("genesis_pop", func(t *testing.T) {
 		f := newGoldenFixture(t)
 		setCeremonyNow(t, "2026-10-05T00:00:00Z")
