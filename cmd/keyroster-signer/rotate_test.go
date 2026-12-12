@@ -994,6 +994,55 @@ func TestPrepareFileFormat(t *testing.T) {
 	})
 }
 
+// TestCARotatePrepareLog (03-13b S5): ca-rotate prepare --role log on the
+// agent backend records log generation 2 and writes its prepare file; doctor,
+// a restart and audit verify accept the state, and the help names the role.
+func TestCARotatePrepareLog(t *testing.T) {
+	t.Run("ca_rotate_prepare_role_log", func(t *testing.T) {
+		st := newRotateState(t)
+		g := genesisFiles(t, st)
+		install(t, st, g)
+
+		fp := st.addKey(t)
+		outFile := filepath.Join(t.TempDir(), "log-g2.json")
+		code, out := runSigner(t, "ca-rotate", "prepare", "--state-dir", st.dir, "--role", "log", "--key", fp, "--out", outFile)
+		if code != 0 {
+			t.Fatalf("ca-rotate prepare --role log exited %d:\n%s", code, out)
+		}
+		if want := "role log generation 2 " + fp + " ssh-ed25519 agent\nprepare file: " + outFile + "\n"; out != want {
+			t.Fatalf("prepare output:\n%s\nwant:\n%s", out, want)
+		}
+		pf := readPrepareFile(t, outFile)
+		pub, err := trust.ParseKey(pf.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pf.Role != "log" || pf.Generation != 2 || ssh.FingerprintSHA256(pub) != fp || pf.Alg != ssh.KeyAlgoED25519 || pf.Custody != "agent" {
+			t.Fatalf("prepare file = %+v, want log generation 2 %s ssh-ed25519 agent", pf, fp)
+		}
+		if n := st.count(t, "SELECT count(*) FROM ca_key_generations WHERE role='log'"); n != 2 {
+			t.Fatalf("ca_key_generations holds %d log rows, want 2", n)
+		}
+
+		if code, out := runSigner(t, "doctor", "--state-dir", st.dir); code != 0 {
+			t.Fatalf("doctor after prepare exited %d:\n%s", code, out)
+		}
+		startSigner(t, st)
+		rep, export, err := exportAndVerify(t, st, g.rootFP)
+		if err != nil {
+			t.Fatalf("audit verify of the export: %v", err)
+		}
+		if rep.Counts[tlog.KindCAGeneration] != 1 || !strings.Contains(export, `"kind":"ca_generation"`) {
+			t.Fatalf("the export records %d ca_generation entries, want 1", rep.Counts[tlog.KindCAGeneration])
+		}
+
+		_, help := runSigner(t, "ca-rotate", "prepare", "-h")
+		if !strings.Contains(help, "user, host or machine (a CA key), or log (the log key)") {
+			t.Fatalf("the help of ca-rotate prepare does not name the log role:\n%s", help)
+		}
+	})
+}
+
 // writeSoftwareKeys writes the five generation-1 key files of the software
 // backend into {stateDir}/software (0700, each file 0600) in the backend's
 // format: an armored age file with one scrypt recipient for passphrase,

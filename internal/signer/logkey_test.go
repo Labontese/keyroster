@@ -2020,9 +2020,6 @@ func TestLogKeyRotationInstall(t *testing.T) {
 	t.Run("prepare_exported_still_refuses_log", func(t *testing.T) {
 		e := newGenEnv(t)
 		before := written(t, e)
-		if _, err := PrepareGeneration(ctx, e.db, e.be, keystore.RoleLog, "", nil); !errors.Is(err, ErrRotationRole) {
-			t.Fatalf("PrepareGeneration(log) = %v, want rotation_role_not_supported", err)
-		}
 		if _, err := RetireKeys(ctx, e.db, e.be, keystore.RoleLog); !errors.Is(err, ErrRotationRole) {
 			t.Fatalf("RetireKeys(log) = %v, want rotation_role_not_supported", err)
 		}
