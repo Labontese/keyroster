@@ -37,7 +37,7 @@ func runInstallBundle(ctx context.Context, args []string, stdout, stderr io.Writ
 	var pins, backendOpts listFlag
 	fs.Var(&pins, "pin", "SHA256 fingerprint of a root key, obtained out of band (repeatable; genesis only: the bundle's root set must be exactly the pinned set)")
 	fs.Var(&backendOpts, "backend-opt", "override a backend option stored by ca-init, key=value (repeatable)")
-	previousPath := fs.String("previous", "", "an export-log file of this log kept off the box; its last line, the signed checkpoint, must be extended by the log (required for a CA switch)")
+	previousPath := fs.String("previous", "", "an export-log file of this log kept off the box; its last line, the signed checkpoint, must be extended by the log (required for a CA switch and for a log-key change)")
 	if err := fs.Parse(args); err != nil {
 		return errUsage
 	}

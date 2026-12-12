@@ -47,6 +47,12 @@ var (
 	// refused credential keeps its exit status; no other generation is
 	// tried.
 	ErrBundleKeyUnavailable = errors.New("bundle_key_unavailable")
+	// ErrRotatedKeyUnavailable refuses the install of a log-key change
+	// whose new log key does not open in the backend, or whose signature
+	// on the log_key_handover entry's checkpoint does not verify under the
+	// bundle's log key (03-13b). The first is refused before the
+	// transaction, the second rolls it back; nothing is written.
+	ErrRotatedKeyUnavailable = errors.New("rotated_key_unavailable")
 )
 
 // initRoles is the fixed role order of ca-init, ca-pubkeys.json and the
@@ -532,12 +538,17 @@ func openOnlineKey(be keystore.Backend, g signerdb.CAGeneration) (keystore.CAKey
 	return key, nil
 }
 
-// checkOnlineKeysUnchanged refuses a bundle b whose ops or log key is not
-// the generation in force: the installed bundle's (keyInForce), or
-// generation 1 before the genesis install (installed nil). This signer
-// installs no change of either key (03-13b).
+// checkOnlineKeysUnchanged refuses a bundle b whose ops key is not the
+// generation in force: the installed bundle's (keyInForce), or generation 1
+// before the genesis install (installed nil); this signer installs no ops
+// key change (03-13c). Before the genesis install it refuses a log key
+// other than generation 1 too; a successor's log-key change is
+// checkLogKeyChange's (03-13b).
 func checkOnlineKeysUnchanged(b, installed *trust.Bundle, gens []signerdb.CAGeneration) error {
 	for _, role := range onlineRoles {
+		if role == "log" && installed != nil {
+			continue
+		}
 		next, err := keyInForce(b, gens, role)
 		if err != nil {
 			return err
@@ -556,6 +567,70 @@ func checkOnlineKeysUnchanged(b, installed *trust.Bundle, gens []signerdb.CAGene
 		}
 	}
 	return nil
+}
+
+// logKeyChange is what checkLogKeyChange finds for a successor that
+// changes the log key (03-13b): the stored generation in force before it
+// and the one it names.
+type logKeyChange struct {
+	old, next signerdb.CAGeneration
+}
+
+// checkLogKeyChange reports whether b changes the log key of installed, the
+// bundle in force (03-13b): the key b names must then be a stored log
+// generation with b's algorithm and custody, above the generation in force
+// (no going back), else log_key_not_newer naming both generations and the
+// key. A genesis install (installed nil) changes nothing here;
+// checkOnlineKeysUnchanged requires its log key to be generation 1.
+func checkLogKeyChange(b, installed *trust.Bundle, gens []signerdb.CAGeneration) (logKeyChange, bool, error) {
+	if installed == nil {
+		return logKeyChange{}, false, nil
+	}
+	old, err := keyInForce(installed, gens, "log")
+	if err != nil {
+		return logKeyChange{}, false, err
+	}
+	pub, err := trust.ParseKey(b.Log.Key)
+	if err != nil {
+		return logKeyChange{}, false, fmt.Errorf("%w: the bundle's log key: %w", ErrBundleKeys, err)
+	}
+	if bytes.Equal(pub.Marshal(), old.PublicKey) {
+		return logKeyChange{}, false, nil
+	}
+	change := fmt.Sprintf("the bundle changes the log key from generation %d (%s) to %s",
+		old.Generation, fingerprintOfWire(old.PublicKey), ssh.FingerprintSHA256(pub))
+	for _, g := range gens {
+		if g.Role != "log" || !bytes.Equal(g.PublicKey, pub.Marshal()) {
+			continue
+		}
+		switch {
+		case g.Alg != b.Log.Alg || g.Custody != b.Log.Custody:
+			return logKeyChange{}, false, fmt.Errorf("%w: %s, named with algorithm %s and custody %s, but stored log generation %d of that key is (%s, %s)",
+				ErrLogKeyNotNewer, change, b.Log.Alg, b.Log.Custody, g.Generation, g.Alg, g.Custody)
+		case g.Generation <= old.Generation:
+			return logKeyChange{}, false, fmt.Errorf("%w: %s, stored log generation %d, which is not above generation %d in force",
+				ErrLogKeyNotNewer, change, g.Generation, old.Generation)
+		}
+		return logKeyChange{old: old, next: g}, true, nil
+	}
+	return logKeyChange{}, false, fmt.Errorf("%w: %s, which is no stored log generation", ErrLogKeyNotNewer, change)
+}
+
+// openRotatedKey opens g, the new log key of a change, through
+// keystore.KeyFor (openGenerationKey). A key that does not open is
+// rotated_key_unavailable, naming the generation and the fingerprint and
+// wrapping the backend's error; a key that opens with another custody than
+// its row is the ErrBundleKeys mismatch (03-13b).
+func openRotatedKey(be keystore.Backend, g signerdb.CAGeneration) (keystore.CAKey, error) {
+	key, err := openGenerationKey(be, g)
+	if errors.Is(err, ErrBundleKeys) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: the new log key, generation %d (%s), does not open: %w",
+			ErrRotatedKeyUnavailable, g.Generation, fingerprintOfWire(g.PublicKey), err)
+	}
+	return key, nil
 }
 
 // openGenerationKey opens the key of generation row g through

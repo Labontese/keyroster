@@ -241,8 +241,9 @@ type SwitchFloor struct {
 
 // GenerationFact is one stored CA key generation (03-12): State is the
 // state of the installed bundle's entry with the same key (active for the
-// ops or log key the bundle names), or prepared when the bundle names no
-// such entry. TrustedUntil is the end of a draining entry (03-12c) and
+// ops or log key the bundle names), replaced for an ops or log generation
+// below the one the bundle names (03-13b), or prepared when the bundle
+// names no such entry. TrustedUntil is the end of a draining entry (03-12c) and
 // empty otherwise.
 type GenerationFact struct {
 	Role                             string

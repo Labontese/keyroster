@@ -288,6 +288,39 @@ func TestDoctorGenerationsAndMarker(t *testing.T) {
 	t.Fatalf("doctor printed no OK generations line:\n%s", out)
 }
 
+// TestDoctorReplacedLogGeneration (03-13b): once a bundle naming a later log
+// generation is in force, doctor lists the log generation it replaced as
+// replaced, never as prepared; the generation in force is active and a later
+// one prepared.
+func TestDoctorReplacedLogGeneration(t *testing.T) {
+	t.Run("doctor_replaced_log_generation_not_prepared", func(t *testing.T) {
+		var (
+			gens []signerdb.CAGeneration
+			keys []ssh.PublicKey
+		)
+		for _, n := range []uint32{1, 2, 3} {
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := ssh.NewSignerFromKey(priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, s.PublicKey())
+			gens = append(gens, signerdb.CAGeneration{Role: "log", Generation: n, PublicKey: s.PublicKey().Marshal(), Alg: s.PublicKey().Type(), Custody: "software"})
+		}
+		b := &trust.Bundle{Log: trust.LogEntry{Key: trust.FormatKey(keys[1])}}
+		states := map[uint32]string{}
+		for _, f := range generationFacts(gens, b) {
+			states[f.Generation] = f.State
+		}
+		if states[1] != "replaced" || states[2] != "active" || states[3] != "prepared" {
+			t.Fatalf("doctor lists log generations 1, 2 and 3 as %q, %q and %q; want replaced, active and prepared", states[1], states[2], states[3])
+		}
+	})
+}
+
 // TestDoctorUnrecordedGenerationFile (03-12, 03-12f): a
 // {state-dir}/software <role>-g<N>.age file or a {state-dir}/tpm
 // <role>-g<N>.tpmkey and .auth pair that no generation row names is a WARN

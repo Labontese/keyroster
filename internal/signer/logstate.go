@@ -1110,6 +1110,45 @@ func checkLogCovers(snap *signerdb.LogSnapshot, size uint64, issued issuedSummar
 // and runs tx through logTx, which publishes the pending state only after
 // COMMIT.
 func (s *Signer) appendLocked(_ context.Context, tx *sql.Tx, leaf tlog.Leaf) (uint64, error) {
+	return s.appendSignedLocked(tx, leaf, s.origin, func(cp tlog.Checkpoint) ([]byte, error) { return tlog.SignCheckpoint(cp, s.cpSigner) })
+}
+
+// appendHandoverLocked appends leaf, the log_key_handover entry of the
+// install of a log-key change, to the open transaction tx (03-13b): the one
+// append whose checkpoint another key than s.logKey signs. next, the new
+// log key opened in this run, signs it under the origin of want, the log key
+// the installed bundle names, and the signed checkpoint must verify under
+// want with the new size and root before it is written; otherwise, as when
+// next does not sign, the append fails rotated_key_unavailable and the
+// transaction rolls back. s keeps its own key and verifier.
+func (s *Signer) appendHandoverLocked(tx *sql.Tx, leaf tlog.Leaf, next keystore.CAKey, want ssh.PublicKey) error {
+	origin := tlog.Origin(want)
+	fp := ssh.FingerprintSHA256(want)
+	ns, err := tlog.NewNoteSigner(origin, next)
+	if err != nil {
+		return fmt.Errorf("%w: the new log key %s: %w", ErrRotatedKeyUnavailable, fp, err)
+	}
+	v, err := tlog.NewNoteVerifier(origin, want)
+	if err != nil {
+		return fmt.Errorf("signer: log key: %w", err)
+	}
+	_, err = s.appendSignedLocked(tx, leaf, origin, func(cp tlog.Checkpoint) ([]byte, error) {
+		signed, err := tlog.SignCheckpoint(cp, ns)
+		if err != nil {
+			return nil, fmt.Errorf("%w: the new log key %s does not sign the handover's checkpoint of size %d: %w", ErrRotatedKeyUnavailable, fp, cp.Size, err)
+		}
+		got, err := tlog.OpenCheckpoint(signed, v)
+		if err != nil || got.Size != cp.Size || !bytes.Equal(got.Root, cp.Root) {
+			return nil, fmt.Errorf("%w: the handover's checkpoint of size %d does not verify under the bundle's log key %s", ErrRotatedKeyUnavailable, cp.Size, fp)
+		}
+		return signed, nil
+	})
+	return err
+}
+
+// appendSignedLocked is appendLocked with the checkpoint of the new size
+// under origin signed by sign.
+func (s *Signer) appendSignedLocked(tx *sql.Tx, leaf tlog.Leaf, origin string, sign func(tlog.Checkpoint) ([]byte, error)) (uint64, error) {
 	if s.broken != nil {
 		return 0, s.broken
 	}
@@ -1130,7 +1169,7 @@ func (s *Signer) appendLocked(_ context.Context, tx *sql.Tx, leaf tlog.Leaf) (ui
 	if err != nil {
 		return 0, err
 	}
-	signed, err := tlog.SignCheckpoint(tlog.Checkpoint{Origin: s.origin, Size: s.pending.Size(), Root: root}, s.cpSigner)
+	signed, err := sign(tlog.Checkpoint{Origin: origin, Size: s.pending.Size(), Root: root})
 	if err != nil {
 		return 0, err
 	}
