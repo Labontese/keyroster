@@ -24,6 +24,7 @@ import (
 	"github.com/Labontese/keyroster/internal/signerdb"
 	"github.com/Labontese/keyroster/internal/tlog"
 	"github.com/Labontese/keyroster/internal/trust"
+	"github.com/Labontese/keyroster/internal/wire"
 )
 
 // TestPrepareGeneration (03-12): PrepareGeneration records the next CA key
@@ -277,7 +278,7 @@ func TestPrepareGeneration(t *testing.T) {
 			}
 		}
 	})
-	for _, role := range []keystore.Role{keystore.RoleOps, keystore.RoleLog, "foo"} {
+	for _, role := range []keystore.Role{keystore.RoleOps, "foo"} {
 		name := "role_" + string(role) + "_refused"
 		if role == "foo" {
 			name = "role_unknown_refused"
@@ -310,6 +311,250 @@ func TestPrepareGeneration(t *testing.T) {
 		e := newInstallEnv(t, NewFixture(t, 1, 1))
 		if _, err := PrepareGeneration(ctx, e.db, e.be, keystore.RoleUser, "", nil); !errors.Is(err, ErrNoTrustBundle) {
 			t.Fatalf("PrepareGeneration before any bundle = %v, want ErrNoTrustBundle", err)
+		}
+	})
+}
+
+// slotCard is a genBackend that places each later generation as the piv
+// backend does (03-12f): in the first generation slot, 87 to 95, that no
+// entry of used names, returned as the location.
+type slotCard struct{ *genBackend }
+
+func (b slotCard) ProvisionGeneration(role keystore.Role, generation uint32, used []string) (ssh.PublicKey, string, error) {
+	pub, _, err := b.genBackend.ProvisionGeneration(role, generation, used)
+	if err != nil {
+		return nil, "", err
+	}
+	for id := 0x87; id <= 0x95; id++ {
+		if slot := fmt.Sprintf("%x", id); !slices.Contains(used, slot) {
+			return pub, slot, nil
+		}
+	}
+	return nil, "", errors.New("no free generation slot")
+}
+
+// TestPrepareLogGeneration (03-13b S5): the exported PrepareGeneration, which
+// ca-rotate prepare calls, records the next log generation with the checks
+// a CA role gets (the custody of generation 1, the next free slot,
+// rotation_key_revoked), its ca_generation entry signed by the log key in
+// force; prepare of ops and retire-key of ops or log stay
+// rotation_role_not_supported, writing nothing.
+func TestPrepareLogGeneration(t *testing.T) {
+	ctx := context.Background()
+	// unchanged requires a refusal to have left the log, the rows and the
+	// backend as before.
+	unchanged := func(t *testing.T, e *genEnv, before string) {
+		t.Helper()
+		if after := written(t, e); after != before {
+			t.Fatalf("the refusal wrote: %s, was %s", after, before)
+		}
+		if n := e.be.provisionCount(); n != 0 {
+			t.Fatalf("the backend was asked to create %d keys", n)
+		}
+	}
+	t.Run("prepare_log_records_generation_2", func(t *testing.T) {
+		e := newGenEnv(t)
+		leaves, rows := e.leaves(t), len(e.gens(t))
+		g, err := e.prepare(keystore.RoleLog, "")
+		if err != nil {
+			t.Fatalf("PrepareGeneration(log) = %v", err)
+		}
+		if g.Role != "log" || g.Generation != 2 || g.Custody != "software" || g.Alg != ssh.KeyAlgoED25519 || g.Location != "loc-log-g2" {
+			t.Fatalf("generation %+v, want log generation 2, software, at loc-log-g2", g)
+		}
+		if n := e.leaves(t); n != leaves+1 {
+			t.Fatalf("%d leaves after prepare, want %d", n, leaves+1)
+		}
+		if n := len(e.gens(t)); n != rows+1 {
+			t.Fatalf("%d generation rows after prepare, want %d", n, rows+1)
+		}
+		l := lastLeaf(t, e.db)
+		body, err := tlog.DecodeCAGenerationBody(l.Body)
+		if l.Kind != tlog.KindCAGeneration || err != nil || body.Role != "log" || body.Generation != 2 || string(body.PublicKey) != string(g.PublicKey) {
+			t.Fatalf("the last leaf %s %+v does not record %+v (%v)", l.Kind, body, g, err)
+		}
+		if !opensUnder(latestCP(t, e), e.logKey()) {
+			t.Fatal("the checkpoint of the ca_generation entry is not signed by log generation 1, the key in force")
+		}
+		// The bundle in force still names generation 1, and a start serves it.
+		s, err := startWith(t, e, e.be, false)
+		if err != nil {
+			t.Fatalf("start after prepare: %v", err)
+		}
+		if got, want := statusFingerprint(t, s, "log"), fpOfSigner(e.fx.Roles[keystore.RoleLog]); got != want {
+			t.Fatalf("Status reports the log key %s, want generation 1 %s", got, want)
+		}
+	})
+	t.Run("prepare_log_after_rotation_records_generation_3", func(t *testing.T) {
+		e := newGenEnv(t)
+		g2 := rotate(t, e)
+		// Generation 1 is gone: prepare opens only the key in force.
+		e.be.drop(t, keystore.RoleLog, 1)
+		g3, err := e.prepare(keystore.RoleLog, "")
+		if err != nil {
+			t.Fatalf("PrepareGeneration(log) after the rotation = %v", err)
+		}
+		if g3.Role != "log" || g3.Generation != 3 || g3.Location != "loc-log-g3" {
+			t.Fatalf("generation %+v, want log generation 3 at loc-log-g3", g3)
+		}
+		cp := latestCP(t, e)
+		if !opensUnder(cp, pubOf(t, g2)) || opensUnder(cp, e.logKey()) {
+			t.Fatal("the checkpoint of the ca_generation entry is not signed by log generation 2 alone, the key in force")
+		}
+	})
+	t.Run("prepare_log_twice_records_generations_2_and_3", func(t *testing.T) {
+		// No install between the two: generation 1 stays the key in force.
+		e := newGenEnv(t)
+		g2 := e.mustPrepare(t, keystore.RoleLog)
+		g3 := e.mustPrepare(t, keystore.RoleLog)
+		if g2.Generation != 2 || g3.Generation != 3 {
+			t.Fatalf("two log prepares recorded generations %d and %d, want 2 and 3", g2.Generation, g3.Generation)
+		}
+		for _, g := range []signerdb.CAGeneration{g2, g3} {
+			if row := logGenRow(t, e, g.Generation); string(row.PublicKey) != string(g.PublicKey) {
+				t.Fatalf("the stored log generation %d is not the prepared key", g.Generation)
+			}
+		}
+		cp := latestCP(t, e)
+		if !opensUnder(cp, e.logKey()) || opensUnder(cp, pubOf(t, g2)) {
+			t.Fatal("the checkpoint of the second ca_generation entry is not signed by log generation 1 alone, the key in force")
+		}
+	})
+	// The distinctness refusals of TestPrepareGeneration's key_equal_* leaves,
+	// for role log, each with nothing written.
+	for _, tc := range []struct {
+		name string
+		key  func(e *genEnv) ssh.Signer
+		want error
+		text string
+	}{
+		{"prepare_log_key_equal_root_refused", func(e *genEnv) ssh.Signer { return e.fx.Root }, ErrBundleKeys, "root key"},
+		{"prepare_log_key_equal_admin_refused", func(e *genEnv) ssh.Signer { return e.fx.Admins[0] }, ErrBundleKeys, "admin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newGenEnv(t)
+			k := tc.key(e)
+			hold(e, k)
+			before := written(t, e)
+			_, err := e.prepare(keystore.RoleLog, fpOfSigner(k))
+			if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("PrepareGeneration(log) = %v, want %v naming the %s", err, tc.want, tc.text)
+			}
+			unchanged(t, e, before)
+		})
+	}
+	t.Run("prepare_log_key_equal_replaced_generation_refused", func(t *testing.T) {
+		// After a log-key change, generation 1 is a replaced log key that the
+		// backend still holds.
+		e := newGenEnv(t)
+		rotate(t, e)
+		before := written(t, e)
+		_, err := e.prepare(keystore.RoleLog, fpOfSigner(e.fx.Roles[keystore.RoleLog]))
+		if !errors.Is(err, ErrKeySelection) || !strings.Contains(err.Error(), "stored generation 1 of log") {
+			t.Fatalf("PrepareGeneration(log) with the replaced generation 1 key = %v, want ErrKeySelection naming stored generation 1 of log", err)
+		}
+		if after := written(t, e); after != before {
+			t.Fatalf("the refusal wrote: %s, was %s", after, before)
+		}
+	})
+	t.Run("prepare_log_custody_mismatch_refused", func(t *testing.T) {
+		e := newGenEnv(t)
+		other := newEd25519(t)
+		hold(e, other)
+		before := written(t, e)
+		// Only the new key reports custody agent; log generation 1 is software.
+		be := oneCustodyBackend{memBackend: e.be.memBackend, fp: fpOfSigner(other), custody: keystore.CustodyAgent}
+		_, err := PrepareGeneration(ctx, e.db, be, keystore.RoleLog, fpOfSigner(other), nil)
+		if !errors.Is(err, ErrRotationCustody) || !strings.HasPrefix(err.Error(), "rotation_custody_mismatch") || !strings.Contains(err.Error(), "generation 1 of log") {
+			t.Fatalf("PrepareGeneration(log) with a key of another custody = %v, want rotation_custody_mismatch naming log", err)
+		}
+		unchanged(t, e, before)
+	})
+	t.Run("prepare_log_revoked_key_refused", func(t *testing.T) {
+		re := newRevokeEnv(t, 1, 1, testInstallationID)
+		k := newSwKit(re)
+		s := newEd25519(t)
+		re.revokeAny(t, &wire.RevokeRequest{Target: wire.TargetKey, Key: s.PublicKey().Marshal()})
+		k.stopped(t, func(db *signerdb.DB) {
+			k.gb.mu.Lock()
+			k.gb.keys[fpOfSigner(s)] = s
+			k.gb.mu.Unlock()
+			gens, err := db.CAGenerations(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaves := leafCount(t, db)
+			_, err = PrepareGeneration(ctx, db, k.gb, keystore.RoleLog, fpOfSigner(s), k.clk.Now)
+			if !errors.Is(err, ErrKeyRevoked) || !strings.HasPrefix(err.Error(), "rotation_key_revoked") || !strings.Contains(err.Error(), "generation 2 of log") {
+				t.Fatalf("PrepareGeneration(log) of a key revoked by key = %v, want rotation_key_revoked naming log generation 2", err)
+			}
+			after, err := db.CAGenerations(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := leafCount(t, db); n != leaves || len(after) != len(gens) {
+				t.Fatalf("%d leaves and %d rows after the refusal, want %d and %d", n, len(after), leaves, len(gens))
+			}
+		})
+	})
+	t.Run("prepare_log_piv_takes_next_free_slot", func(t *testing.T) {
+		e := newGenEnv(t)
+		card := slotCard{e.be}
+		u, err := PrepareGeneration(ctx, e.db, card, keystore.RoleUser, "", nil)
+		if err != nil || u.Location != "87" {
+			t.Fatalf("PrepareGeneration(user) = %+v, %v; want slot 87", u, err)
+		}
+		g, err := PrepareGeneration(ctx, e.db, card, keystore.RoleLog, "", nil)
+		if err != nil || g.Role != "log" || g.Generation != 2 || g.Location != "88" {
+			t.Fatalf("PrepareGeneration(log) = %+v, %v; want log generation 2 in slot 88", g, err)
+		}
+		if row := logGenRow(t, e, 2); row.Location != "88" {
+			t.Fatalf("the stored log generation 2 records location %q, want 88", row.Location)
+		}
+		e.be.mu.Lock()
+		defer e.be.mu.Unlock()
+		if len(e.be.used) != 2 || !slices.Equal(e.be.used[1], []string{"87"}) {
+			t.Fatalf("the used locations of the two provisioning calls are %q, want the log's to be [87]", e.be.used)
+		}
+	})
+	t.Run("prepare_ops_still_refused", func(t *testing.T) {
+		e := newGenEnv(t)
+		before := written(t, e)
+		_, err := e.prepare(keystore.RoleOps, "")
+		if !errors.Is(err, ErrRotationRole) || !strings.HasPrefix(err.Error(), "rotation_role_not_supported") ||
+			!strings.Contains(err.Error(), "03-13c") || strings.Contains(err.Error(), "log") {
+			t.Fatalf("PrepareGeneration(ops) = %v, want rotation_role_not_supported naming 03-13c only", err)
+		}
+		unchanged(t, e, before)
+	})
+	t.Run("retire_key_log_refused", func(t *testing.T) {
+		// After a rotation generation 1 is an earlier log key, still held.
+		e := newGenEnv(t)
+		rotate(t, e)
+		before := written(t, e)
+		_, err := RetireKeys(ctx, e.db, e.be, keystore.RoleLog)
+		if !errors.Is(err, ErrRotationRole) || !strings.HasPrefix(err.Error(), "rotation_role_not_supported") || !strings.Contains(err.Error(), "03-13d") {
+			t.Fatalf("RetireKeys(log) = %v, want rotation_role_not_supported naming 03-13d", err)
+		}
+		if after := written(t, e); after != before {
+			t.Fatalf("the refused retire-key wrote: %s, was %s", after, before)
+		}
+		if !e.be.held(fpOfSigner(e.fx.Roles[keystore.RoleLog])) {
+			t.Fatal("the refused retire-key removed log generation 1")
+		}
+	})
+	t.Run("retire_key_ops_refused", func(t *testing.T) {
+		e := newGenEnv(t)
+		before := written(t, e)
+		_, err := RetireKeys(ctx, e.db, e.be, keystore.RoleOps)
+		if !errors.Is(err, ErrRotationRole) || !strings.HasPrefix(err.Error(), "rotation_role_not_supported") || !strings.Contains(err.Error(), "03-13c") {
+			t.Fatalf("RetireKeys(ops) = %v, want rotation_role_not_supported naming 03-13c", err)
+		}
+		if after := written(t, e); after != before {
+			t.Fatalf("the refused retire-key wrote: %s, was %s", after, before)
+		}
+		if !e.be.held(fpOfSigner(e.fx.Roles[keystore.RoleOps])) {
+			t.Fatal("the refused retire-key removed the ops key")
 		}
 	})
 }

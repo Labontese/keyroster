@@ -25,7 +25,8 @@ import (
 // the runbook and the operator search for.
 var (
 	// ErrRotationRole refuses a role whose generations are not supported:
-	// ops and log keys rotate in 03-13c and 03-13b.
+	// prepare takes the CA roles and the log key (03-13b), the ops key
+	// rotates in 03-13c, and retire-key takes the CA roles only.
 	ErrRotationRole = errors.New("rotation_role_not_supported")
 	// ErrRotationBackend refuses a stored backend name that is not a
 	// registered keystore backend.
@@ -56,11 +57,11 @@ func CheckRotationBackend(name string) error {
 	return nil
 }
 
-// PrepareGeneration records the next CA key generation of role (user, host
-// or machine) for a later rotation (03-12, D-14): with selectFP the backend
-// key with that fingerprint, opened at the next generation through
-// keystore.KeyFor, otherwise a key the backend creates
-// (keystore.GenerationProvisioner). The new key must have the custody of
+// PrepareGeneration records the next key generation of role (the CA roles
+// user, host and machine, or log since 03-13b) for a later rotation (03-12,
+// D-14): with selectFP the backend key with that fingerprint, opened at the
+// next generation through keystore.KeyFor, otherwise a key the backend
+// creates (keystore.GenerationProvisioner). The new key must have the custody of
 // the role's generation 1 and may equal no stored generation of any role,
 // no root key of any trust bundle the log records (retired roots
 // included), no key of the installed bundle in any state and no admin of
@@ -77,7 +78,7 @@ func PrepareGeneration(ctx context.Context, db *signerdb.DB, be keystore.Backend
 	if db == nil || be == nil {
 		return signerdb.CAGeneration{}, errors.New("signer: PrepareGeneration needs a state database and a keystore backend")
 	}
-	if err := checkRotationRole(role); err != nil {
+	if err := checkGenerationRole(role); err != nil {
 		return signerdb.CAGeneration{}, err
 	}
 	if clock == nil {
@@ -120,36 +121,48 @@ func PrepareGeneration(ctx context.Context, db *signerdb.DB, be keystore.Backend
 	return prepareGeneration(ctx, lw, db, be, role, selectFP, clock)
 }
 
+// errOpsGenerations is the refusal of the ops role: its key rotates in
+// 03-13c.
+func errOpsGenerations() error {
+	return fmt.Errorf("%w: role ops: ops key generations arrive in 03-13c", ErrRotationRole)
+}
+
 // checkRotationRole accepts the CA roles user, host and machine: the roles
-// ca-rotate prepare (PrepareGeneration) and retire-key (RetireKeys) take.
+// ca-rotate retire-key (RetireKeys) takes. An earlier log key is not a
+// draining CA key; its removal is 03-13d's.
 func checkRotationRole(role keystore.Role) error {
 	switch role {
 	case keystore.RoleUser, keystore.RoleHost, keystore.RoleMachine:
 		return nil
-	case keystore.RoleOps, keystore.RoleLog:
-		return fmt.Errorf("%w: role %s: log key generations arrive in 03-13b and ops key generations in 03-13c", ErrRotationRole, role)
+	case keystore.RoleOps:
+		return errOpsGenerations()
+	case keystore.RoleLog:
+		return fmt.Errorf("%w: role log: retire-key removes draining CA keys; removing an earlier log key is 03-13d's", ErrRotationRole)
 	default:
 		return fmt.Errorf("%w: unknown role %q (user, host or machine)", ErrRotationRole, role)
 	}
 }
 
-// checkGenerationRole accepts the roles whose next generation
-// prepareGeneration records: the CA roles and, since a log-key change
-// installs (03-13b), the log key. The ops key rotates in 03-13c; the
-// command opens prepare to the log role in S5 of 03-13b.
+// checkGenerationRole accepts the roles whose next generation ca-rotate
+// prepare (PrepareGeneration and prepareGeneration) records: the CA roles
+// and, since a log-key change installs (03-13b), the log key. The ops key
+// rotates in 03-13c.
 func checkGenerationRole(role keystore.Role) error {
-	if role == keystore.RoleLog {
+	switch role {
+	case keystore.RoleUser, keystore.RoleHost, keystore.RoleMachine, keystore.RoleLog:
 		return nil
+	case keystore.RoleOps:
+		return errOpsGenerations()
+	default:
+		return fmt.Errorf("%w: unknown role %q (user, host, machine or log)", ErrRotationRole, role)
 	}
-	return checkRotationRole(role)
 }
 
 // prepareGeneration is PrepareGeneration after the log writer lw exists
 // (its log checks have run): it reads every distinctness input, then
 // selects or creates the key, checks it, and refuses a key this signer's
 // KRL revokes by key (rotation_key_revoked, 03-13), and writes the row and
-// the ca_generation entry in one logTx. Unlike PrepareGeneration it also
-// takes role log (checkGenerationRole, 03-13b).
+// the ca_generation entry in one logTx.
 func prepareGeneration(ctx context.Context, lw *Signer, db *signerdb.DB, be keystore.Backend, role keystore.Role, selectFP string,
 	clock serial.Clock) (signerdb.CAGeneration, error) {
 	if err := checkGenerationRole(role); err != nil {
