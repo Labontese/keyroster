@@ -817,9 +817,10 @@ change, by name, and what to do:
   change's seal.
 - `rotated_key_unavailable`: the new log key does not open, or its
   checkpoint of the handover entry does not verify under the key the
-  bundle names; the transaction was rolled back and nothing was written.
-  Check the backend. The bundle is burned: prepare again and repeat the
-  ceremony.
+  bundle names; nothing was written: a key that does not open is refused
+  before the transaction starts, and a checkpoint that does not verify
+  rolls it back. Check the backend. The bundle is burned: prepare again
+  and repeat the ceremony.
 - `log_key_not_newer`, at the install: the successor names a log key that
   is no stored log generation above the one in force, or one stored with
   another algorithm or custody. Nothing was written. The bundle is burned:
@@ -836,13 +837,16 @@ The log refusals of a log-key change, which every walk of the log applies
 - `log_key_not_newer`, in a walk: a logged bundle changes the log key to
   no higher log generation logged before it.
 
-Each of these three means that the database was rewritten or cut. Stop,
-do not edit `signer.db`, and keep the database as it is: copy the state
-directory aside before anything else. Compare its audit log with the
-newest export kept off the box, entry by entry, to see where they part,
-then restore from a backup taken after that export, as the restore
-section below says. There is no other way out of these in this version;
-what a restore cannot repair is 03-13d's.
+Their `log_key_not_newer` says `log state mismatch` and names a leaf; the
+install's says `bundle refused`. Each of these three means that the
+database was rewritten or cut. Stop, do not edit `signer.db`, and keep
+the database as it is: copy the state directory aside before anything
+else. Compare its audit log with the newest export kept off the box,
+entry by entry, to see where they part, then restore from a backup taken after that export and after the install
+of the last log-key change, as the restore section below says. A restore
+of a backup from before a log-key change is not covered in this version:
+stop and escalate (03-13d). There is no other way out of these in this
+version; what a restore cannot repair is 03-13d's.
 
 (Run in CI: TestLogKeyRotationInstall, TestLogKeyRotationRead,
 TestLogWalkRules, TestInstallBundlePreviousSeals, TestDoctorLogKeyInForce
@@ -892,8 +896,15 @@ it: keep each export, and verify the next one with
 > since work again. `serve` and `doctor` accept it, because the older state
 > is exactly what the older log records. The same happens when someone
 > with write access to `signer.db` cuts the log and those tables back to
-> an earlier signed prefix. The CA, ops and log keys cannot be rolled back
-> this way (the bundle must list the keys ca-init recorded). Phase 4 makes
+> an earlier signed prefix. The keys come back with that bundle too. A
+> restore from before a CA switch makes the old CA key the active key
+> again ("Restore from before the last switch" below). A restore from
+> before a log-key change makes the old log key the log key in force
+> again, because it stays in the backend: nothing removes an earlier log
+> key in this version. That restore is not covered in this version: stop
+> and escalate (03-13d). UNVERIFIED: no test starts a signer on a
+> database from before a log-key change. The ops key does not change in
+> this version, so a restore cannot roll it back. Phase 4 makes
 > `serve` refuse to start without a witnessed checkpoint at least as new
 > as the local one; until then this check is the operator's.
 

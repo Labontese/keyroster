@@ -1145,22 +1145,56 @@ Before you start, four rules:
 ### 1. The export first
 
 The install needs `--previous`: an export of this log kept off the box,
-`/media/transfer/export.jsonl`, taken before the prepare. Use the copy
-that the last install's block put on the medium. If there is none, take
-one now, before anything else, with the block at the end of "Remove the
-old key and restart" (on a signer that is serving, its start changes
-nothing): the export onto the medium as the signer's user, and its audit
-verify with both roots pinned. Never take it after the ceremony, and
-never rebuild it from files on the signer box: an export made just before
-the install would come from the very database the install is meant to
-check, so the check could not fire.
+`/media/transfer/export.jsonl`. Take a new export now, before the
+prepare, whatever the medium already holds. The install in step 4
+requires that the log extends it, so it anchors the log from this step to
+the install: a rewrite of the signer's database in between is refused
+there. It vouches for nothing before this step. That is the work of an
+earlier export kept off the box, through the second audit verify below;
+without one, nothing vouches for the log before step 1.
+
+First move `/media/transfer/export.jsonl` aside under another name and
+keep it: it is the earlier export below, and the block writes the new
+export under the same name. Then, as the signer's user:
+
+```
+S=/var/lib/keyroster-signer
+runuser -u keyroster-signer -g keyroster-signer -G tss -- \
+  keyroster-signer export-log --state-dir "$S" --out /tmp/log-rotation.jsonl &&
+runuser -u keyroster-signer -- cat /tmp/log-rotation.jsonl >/media/transfer/export.jsonl &&
+runuser -u keyroster-signer -- rm -f /tmp/log-rotation.jsonl
+keyroster audit verify --pin SHA256:<A from paper> --pin SHA256:<B from paper> --threshold <N> --installation-id <installation id> /media/transfer/export.jsonl
+```
+
+Where an earlier export is kept off the box, the one just moved aside or
+an older one, verify that the new export extends it. This is the check
+that catches a rewrite before this step:
+
+```
+keyroster audit verify --pin SHA256:<A from paper> --pin SHA256:<B from paper> --threshold <N> --installation-id <installation id> \
+  --previous <the earlier export> /media/transfer/export.jsonl
+```
+
+Go on only when each exits 0 with a verified report; otherwise stop and
+escalate, as for a fork. The new export stays on the medium, off the box,
+until step 4 reads it. The rule against a fresh export is the install's:
+an export taken at or after the install attempt, or rebuilt from files on
+the signer box, comes from the very database the install is meant to
+check, so it always extends itself and is no anchor.
 
 ### 2. Prepare the next log key
 
 Run [signer-install.md](signer-install.md) "Prepare a CA key generation"
-with `--role log` and `--out` naming `log-g2.json` in `incoming`. It
-prints `role log generation 2 <fingerprint> <alg> <custody>` on the
-signer console. Read the fingerprint aloud to the second person, who
+with `--role log` and `--out` naming a new file `log-g<N>.json` in
+`incoming`, `<N>` the generation it prepares. It prints
+`role log generation <N> <fingerprint> <alg> <custody>` on the signer
+console. prepare always makes the generation above the highest one
+stored for the role, also after a burned bundle, whose generation stays
+stored unused: the first rotation prepares generation 2, a prepare after
+a burned bundle of generation 2 prepares generation 3. `--out` refuses a
+file that exists (`exists; name a new prepare file`) and records nothing,
+so name the new generation's file. The examples below use `log-g2.json`.
+Read the fingerprint aloud to the second person, who
 did not run prepare and writes it in the transcript's `Log key rotation`
 row as the new log key fingerprint as read from the signer console.
 Nobody copies it from a file. If more than one log generation is
@@ -1249,39 +1283,57 @@ runuser -u keyroster-signer -g keyroster-signer -G tss -- keyroster-signer insta
 `install-bundle` prints `installed bundle version <N>`, and its `log`
 line names the new key and its origin. The install writes the bundle, its
 install entry sealed by the old key and the new key's handover entry in
-one transaction: either all of it or nothing. Its refusals, each of which
-writes nothing:
+one transaction: either all of it or nothing. Each of its refusals writes
+nothing. The last three below are the log refusals that every walk of the
+log gives, the install's walk included, before the successor is read;
+signer-install.md "Install a log-key change" states every refusal.
 
-- `install_previous_required`: no `--previous`; run it again with the
-  export of step 1.
+- `install_previous_required`: no `--previous`. The bundle is not burned:
+  run the block again with the export of step 1.
 - `install_previous_invalid`: the file's last line is not a checkpoint of
   this log, or it does not verify under the log key that the size rule
-  picks for its size; use the export-log file itself, never a fresh export
-  from the signer box.
+  picks for its size. The bundle is not burned: run the block again with
+  the export of step 1 itself, the file on the medium. If that file is
+  the one refused, stop and escalate: never take a fresh export to get
+  past this (step 1).
 - `install_previous_not_extended`: this log does not extend the export;
-  the database was restored or changed after it. Stop and follow
-  signer-install.md "Restore from before the last switch".
+  the database was restored or changed after it. Stop, do not start the
+  signer, keep the bundle, and follow the restore section of
+  signer-install.md ("Snapshot restore: check the clock first" and the
+  sections under it).
 - `bundle_key_unavailable`: the log key in force does not open. There is
   no way out in this version (above). The same name inside
-  `install_previous_invalid` means that the earlier log key an export from
-  before an earlier change needs does not open; use the export taken after
-  that change's seal.
-- `log_key_not_newer`: the successor names a log key that is no stored
-  log generation above the one in force, or one stored with another
-  algorithm or custody (a key prepared on another signer, or a generation
-  in force or replaced). The bundle is burned: prepare again and repeat
-  the ceremony.
+  `install_previous_invalid` means that the size rule gives the file's
+  checkpoint to an earlier log key, which does not open: the file is not
+  the export of step 1; use that one.
+- `log_key_not_newer`, from the install (its message says
+  `bundle refused` and names the change): the successor names a log key
+  that is no stored log generation above the one in force, or one stored
+  with another algorithm or custody (a key prepared on another signer,
+  which this one does not store, or an earlier generation). The bundle is
+  burned.
 - `rotated_key_unavailable`: the new log key does not open, or its
   checkpoint of the handover does not verify under the key the bundle
-  names; the transaction was rolled back. The bundle is burned: check the
-  backend, prepare again and repeat the ceremony.
+  names. Nothing is written: a key that does not open is refused before
+  the transaction starts, and a checkpoint that does not verify rolls the
+  transaction back. The bundle is burned; check the backend before the
+  next prepare.
+- `log_ends_at_seal`, `logged_bundles_not_chained`, and
+  `log_key_not_newer` from the walk (its message says
+  `log state mismatch` and names a leaf): the database was rewritten or
+  cut before this install. Stop: the signer refuses to start on such a
+  log too. Keep the bundle and the state directory as they are and do
+  what signer-install.md "Install a log-key change" says for these.
 
-A refused bundle is burned as in "Install the switch": destroy every copy
-of it, and repeat from a fresh output directory. On any refusal except
-`install_previous_not_extended` and `bundle_key_unavailable` for the key
-in force, start the signer again on the bundle in force, so that issuance
-is not left down; it signs with the old log key, which the refusal left
-in force:
+A missing or wrong `--previous` leaves the bundle usable. A burned
+bundle, from `log_key_not_newer` at the install or
+`rotated_key_unavailable`, is handled as in "Install the switch": destroy
+every copy of it, prepare again (step 2, the next generation) and repeat
+the ceremony from a fresh output directory. On any refusal except
+`install_previous_not_extended`, `bundle_key_unavailable` for the key in
+force and the three refusals of the walk, start the signer again on the
+bundle in force, so that issuance is not left down; it signs with the old
+log key, which the refusal left in force:
 
 ```
 systemctl start keyroster-signer.service
@@ -1305,9 +1357,11 @@ audit verify's `checkpoint signed by:` line names the log key that
 vouches for an export. An export that ends at the change is vouched for
 by the old key alone, and the line says so (`the previous log key: this
 export ends at trust bundle v<N>`); a later one by the new key (`the log
-key of the trust bundle in force`). export-log never writes an export
-that ends at a change, because the install commits the new key's handover
-entry with it, so such an export is a cut copy or a fork: escalate.
+key of the trust bundle in force`). export-log reads the database as it
+is and writes whatever it holds. An honest signer's database never rests
+at a change, because the install commits the new key's handover entry in
+the same transaction, so an export that ends at a change is a cut copy, a
+fork, or comes from a database no honest signer wrote: escalate.
 export-log carries every change's seal on its checkpoint line (`seals`),
 and audit verify demands each one (`log_key_change_unsealed`); no seal is
 ever removed from the signer's database.

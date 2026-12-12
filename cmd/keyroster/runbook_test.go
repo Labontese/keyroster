@@ -1433,8 +1433,10 @@ func TestCARotationSwitchRunbook(t *testing.T) {
 		for _, p := range moveAsideBeforeExports(data) {
 			t.Errorf("ca-rotation.md: %s", p)
 		}
-		if n != 2 {
-			t.Errorf("%d export-log commands in ca-rotation.md, want 2 (after ceremony 1's install and after the switch)", n)
+		// The third is the log-key rotation's export before its prepare
+		// (03-13b), the anchor of that install.
+		if n != 3 {
+			t.Errorf("%d export-log commands in ca-rotation.md, want 3 (after ceremony 1's install, after the switch and before a log-key rotation's prepare)", n)
 		}
 		for _, b := range fencedBlocks(caRotationWindow(t, data, "Install the switch")) {
 			for _, l := range b {
