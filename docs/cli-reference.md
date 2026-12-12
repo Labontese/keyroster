@@ -325,7 +325,7 @@ Probes the server's TLS chain, pins the TLS roots and the trust roots, verifies 
 keyroster known-hosts sync [--admin-key FP]
 ```
 
-Refreshes the files `keyroster_known_hosts`, `keyroster_revoked_hosts.krl` and `keyroster_ssh_config` in `~/.ssh` from the admin-signed directory and the KRL, both verified. `keyroster login` refreshes them too. Exit status: 0 refreshed or unchanged, 3 partly refreshed, 1 nothing written. Flags: `--admin-key`. No positional arguments.
+Refreshes the files `keyroster_known_hosts`, `keyroster_revoked_hosts.krl` and `keyroster_ssh_config` in `~/.ssh` from the admin-signed directory and the KRL, both verified. `keyroster login` refreshes them too. Exit status: 0 refreshed or unchanged, 3 partly refreshed, 1 the refresh failed. The trust check that runs first can already have removed CA lines that the trust bundle no longer trusts from `keyroster_known_hosts`, so files are not guaranteed to be unchanged after a failure. Flags: `--admin-key`. No positional arguments.
 
 ## login
 
@@ -398,7 +398,7 @@ An automation host renews its own machine certificate by proof of possession of 
 
 ## revoke
 
-Revokes certificates, keys, users, hosts and machines. `serial`, `key-id` and `key` report the server's answer as the server's, and exit 0 only when the KRL the server then serves verifies against the root-pinned bundle and lists the revocation. Hosts enforce a revocation only once they have the new KRL. All subcommands take the revoke flags. Subcommands: `serial`, `key-id`, `key`, `user`, `host`, `machine`, `recover`.
+Revokes certificates, keys, users, hosts and machines. `serial`, `key-id` and `key` report the server's answer as the server's, and exit 0 only when the KRL the server then serves verifies against the root-pinned bundle and lists the revocation. Who enforces a revocation, and when, depends on the certificate. A host's sshd refuses a revoked user or machine certificate once the host's keyroster agent has applied the new KRL. A revoked host certificate is refused by SSH clients, once `keyroster login` or `keyroster known-hosts sync` has written the KRL to `~/.ssh/keyroster_revoked_hosts.krl`. All subcommands except `recover` take the revoke flags; `recover` has its own flags. Subcommands: `serial`, `key-id`, `key`, `user`, `host`, `machine`, `recover`.
 
 ### revoke serial
 

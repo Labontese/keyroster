@@ -117,7 +117,7 @@ tests in the same pull request. A bug fix comes with a test that covers the
 bug. A change that only moves or renames code needs no new test, but the
 existing tests must still pass.
 
-Run the full suite from the repository root before you push:
+Run the standard test suite from the repository root before you push:
 
 ```
 go test ./...

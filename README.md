@@ -12,6 +12,8 @@ keyroster is a self-hosted SSH certificate authority and access roster for teams
 
 Development happens in public. The current work is the trust core: an offline trust root, a separate signer process that holds the CA keys (preferably in hardware), and a Merkle audit log. Nothing here is ready for real use yet.
 
+Discovering and reporting the plain SSH keys that grant access outside the CA (the inventory) is planned and not built yet. A revocation takes effect on a host or a client only once it has fetched the new revocation list.
+
 ## Get the software
 
 There are no releases yet: no binaries, no packages and no signed artifacts are published. To try keyroster, clone the repository and build it with the Go toolchain named in `go.mod`'s `toolchain` line:
