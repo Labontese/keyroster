@@ -1,7 +1,7 @@
 # 0008. Key custody: hardware is optional, software is for evaluation only
 
 Status: Accepted
-Date: 2026-10-04
+Date: 2026-10-04, extended 2026-10-08
 
 ## Context
 
