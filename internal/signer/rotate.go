@@ -120,7 +120,8 @@ func PrepareGeneration(ctx context.Context, db *signerdb.DB, be keystore.Backend
 	return prepareGeneration(ctx, lw, db, be, role, selectFP, clock)
 }
 
-// checkRotationRole accepts the CA roles user, host and machine.
+// checkRotationRole accepts the CA roles user, host and machine: the roles
+// ca-rotate prepare (PrepareGeneration) and retire-key (RetireKeys) take.
 func checkRotationRole(role keystore.Role) error {
 	switch role {
 	case keystore.RoleUser, keystore.RoleHost, keystore.RoleMachine:
@@ -132,14 +133,26 @@ func checkRotationRole(role keystore.Role) error {
 	}
 }
 
+// checkGenerationRole accepts the roles whose next generation
+// prepareGeneration records: the CA roles and, since a log-key change
+// installs (03-13b), the log key. The ops key rotates in 03-13c; the
+// command opens prepare to the log role in S5 of 03-13b.
+func checkGenerationRole(role keystore.Role) error {
+	if role == keystore.RoleLog {
+		return nil
+	}
+	return checkRotationRole(role)
+}
+
 // prepareGeneration is PrepareGeneration after the log writer lw exists
 // (its log checks have run): it reads every distinctness input, then
 // selects or creates the key, checks it, and refuses a key this signer's
 // KRL revokes by key (rotation_key_revoked, 03-13), and writes the row and
-// the ca_generation entry in one logTx.
+// the ca_generation entry in one logTx. Unlike PrepareGeneration it also
+// takes role log (checkGenerationRole, 03-13b).
 func prepareGeneration(ctx context.Context, lw *Signer, db *signerdb.DB, be keystore.Backend, role keystore.Role, selectFP string,
 	clock serial.Clock) (signerdb.CAGeneration, error) {
-	if err := checkRotationRole(role); err != nil {
+	if err := checkGenerationRole(role); err != nil {
 		return signerdb.CAGeneration{}, err
 	}
 	stored, err := db.LatestBundle(ctx)

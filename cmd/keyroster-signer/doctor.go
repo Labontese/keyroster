@@ -267,9 +267,20 @@ func drainingHeld(ctx context.Context, db *signerdb.DB, stateDir string, overrid
 
 // generationFacts are the stored CA key generations with the state of the
 // installed bundle's entry for the same key (03-12): active for the ops or
-// log key the bundle names, prepared when the bundle names no such entry.
+// log key the bundle names, replaced for an ops or log generation below the
+// one the bundle names, which a key change put out of force (03-13b), and
+// prepared when the bundle names no such entry.
 func generationFacts(gens []signerdb.CAGeneration, b *trust.Bundle) []doctor.GenerationFact {
 	out := make([]doctor.GenerationFact, 0, len(gens))
+	// inForce is the generation of the ops and of the log key b names.
+	inForce := map[string]uint32{}
+	for _, g := range gens {
+		if pub, err := ssh.ParsePublicKey(g.PublicKey); err == nil && b != nil {
+			if key := trust.FormatKey(pub); (g.Role == "ops" && b.OpsKey.Key == key) || (g.Role == "log" && b.Log.Key == key) {
+				inForce[g.Role] = g.Generation
+			}
+		}
+	}
 	for _, g := range gens {
 		gf := doctor.GenerationFact{Role: g.Role, Generation: g.Generation, Alg: g.Alg, Custody: g.Custody, State: "prepared"}
 		pub, err := ssh.ParsePublicKey(g.PublicKey)
@@ -291,6 +302,8 @@ func generationFacts(gens []signerdb.CAGeneration, b *trust.Bundle) []doctor.Gen
 			}
 			if b.OpsKey.Key == key || b.Log.Key == key {
 				gf.State = "active"
+			} else if n, ok := inForce[g.Role]; ok && g.Generation < n {
+				gf.State = "replaced"
 			}
 		}
 		out = append(out, gf)

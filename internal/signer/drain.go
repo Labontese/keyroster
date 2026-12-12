@@ -27,6 +27,11 @@ var (
 	ErrInstallPreviousInvalid     = fmt.Errorf("%w: install_previous_invalid", ErrBundleInstall)
 	ErrInstallPreviousNotExtended = fmt.Errorf("%w: install_previous_not_extended", ErrBundleInstall)
 	ErrDrainScanMissing           = fmt.Errorf("%w: drain_scan_missing", ErrBundleInstall)
+	// ErrLogKeyNotNewer refuses the install of a log-key change to a key
+	// that is no stored log generation above the one in force, with the
+	// bundle's algorithm and custody (03-13b). Every signer walk refuses a
+	// logged change of that kind by the same name (errLogKeyNotNewer).
+	ErrLogKeyNotNewer = fmt.Errorf("%w: log_key_not_newer", ErrBundleInstall)
 )
 
 // ErrDrainingKeyUsable refuses a signer start while the backend still
@@ -77,8 +82,23 @@ func (n DrainNote) String() string {
 // drain_window_too_short with that certificate and the earliest acceptable
 // trusted_until named. The scan of the log that the binding reads is the
 // one the install's own log walk performs; the issuance table is never
-// read. On any refusal nothing is written. It returns one DrainNote per
-// newly draining entry.
+// read.
+//
+// A successor that names another log key than the installed bundle installs
+// a log-key change (03-13b): its key must be a stored log generation above
+// the one in force, with the bundle's algorithm and custody
+// (log_key_not_newer), the old key must open (bundle_key_unavailable) and the
+// new key too (rotated_key_unavailable), and it needs previous
+// (install_previous_required). One transaction then writes the bundle row,
+// the bundle_install entry at index i, whose checkpoint of size i+1 the old
+// key signs (the seal), and the log_key_handover entry at i+1, naming the
+// bundle's version and both keys, whose checkpoint of size i+2 the new key
+// signs under its own origin and which must verify under the bundle's log
+// key before COMMIT (rotated_key_unavailable, rolled back). So the database
+// holds all of the install or none of it, and never rests at the seal.
+//
+// On any refusal nothing is written. It returns one DrainNote per newly
+// draining entry.
 func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore.Backend, pins []string, threshold int,
 	bundle, bundleSigs, policy, policySigs []byte, clock serial.Clock, previous []byte) (*trust.Bundle, []DrainNote, error) {
 	if db == nil || be == nil {
@@ -179,6 +199,12 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 	if err := checkIssuedNotAhead(b, now); err != nil {
 		return nil, nil, err
 	}
+	// A log-key change is checked before the bundle's keys, so a log key
+	// that is no newer stored generation is refused by that name (03-13b).
+	change, changes, err := checkLogKeyChange(b, installed, gens)
+	if err != nil {
+		return nil, nil, err
+	}
 	if err := checkBundleKeys(b, caKeys, gens); err != nil {
 		return nil, nil, err
 	}
@@ -193,8 +219,27 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 	if err := lw.loaded.checkAdmins(p); err != nil {
 		return nil, nil, err
 	}
-	if b.Log.Origin != tlog.Origin(logKey.PublicKey()) {
-		return nil, nil, fmt.Errorf("%w: log origin %q is not the log key's %q", ErrBundleKeys, b.Log.Origin, tlog.Origin(logKey.PublicKey()))
+	// The origin is that of the log key the bundle names: the key in force,
+	// or the new key of a change, taken from the bundle (checkLogKeyChange
+	// found it equal to its stored row), never from the opened key.
+	logPub := logKey.PublicKey()
+	var newKey keystore.CAKey
+	if changes {
+		if logPub, err = trust.ParseKey(b.Log.Key); err != nil {
+			return nil, nil, fmt.Errorf("%w: the bundle's log key: %w", ErrBundleKeys, err)
+		}
+		// The new key opens in this run, before anything is written, and
+		// signs the handover inside the transaction (03-13b).
+		if newKey, err = openRotatedKey(be, change.next); err != nil {
+			return nil, nil, err
+		}
+		if previous == nil {
+			return nil, nil, fmt.Errorf("%w: the install of a log-key change (log generation %d to %d) needs --previous, an export-log file of this log kept off the box",
+				ErrInstallPreviousRequired, change.old.Generation, change.next.Generation)
+		}
+	}
+	if b.Log.Origin != tlog.Origin(logPub) {
+		return nil, nil, fmt.Errorf("%w: log origin %q is not the log key's %q", ErrBundleKeys, b.Log.Origin, tlog.Origin(logPub))
 	}
 	// The switch's fences, before anything is written (03-12e).
 	notes, err := checkSwitchInstall(lw, installed, installedPol, b, p, now, previous != nil)
@@ -207,14 +252,31 @@ func InstallBundleWithPrevious(ctx context.Context, db *signerdb.DB, be keystore
 	if err != nil {
 		return nil, nil, err
 	}
+	// handover appends the log_key_handover entry of a change, its
+	// checkpoint signed by the new key (03-13b); nothing for another install.
+	handover := func(*sql.Tx) error { return nil }
+	if changes {
+		body, err := (&tlog.LogKeyHandoverBody{BundleVersion: b.Version, OldKey: change.old.PublicKey, NewKey: change.next.PublicKey}).Encode()
+		if err != nil {
+			return nil, nil, err
+		}
+		handover = func(tx *sql.Tx) error {
+			return lw.appendHandoverLocked(tx, tlog.Leaf{TimeMicros: micros(now), Kind: tlog.KindLogKeyHandover, Body: body}, newKey, logPub)
+		}
+	}
+	// One transaction: the bundle row, the bundle_install entry, whose
+	// checkpoint the key in force signs (a change's seal), and a change's
+	// handover, so the log never rests at a seal (03-13b).
 	err = lw.logTx(ctx, func(tx *sql.Tx) error {
 		if err := db.InsertBundle(tx, signerdb.StoredBundle{
 			Version: b.Version, Bundle: bundle, BundleSigs: bundleSigs, Policy: policy, PolicySigs: policySigs, InstalledAt: now,
 		}); err != nil {
 			return err
 		}
-		_, err := lw.appendLocked(ctx, tx, tlog.Leaf{TimeMicros: micros(now), Kind: tlog.KindBundleInstall, Body: enc})
-		return err
+		if _, err := lw.appendLocked(ctx, tx, tlog.Leaf{TimeMicros: micros(now), Kind: tlog.KindBundleInstall, Body: enc}); err != nil {
+			return err
+		}
+		return handover(tx)
 	})
 	if err != nil {
 		return nil, nil, err
