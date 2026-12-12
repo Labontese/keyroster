@@ -10,8 +10,9 @@ Access platforms such as Teleport put a gateway or a custom sshd between users a
 ## Decision
 
 - keyroster never carries SSH traffic. Users connect to hosts with their own ssh client.
-- Stock sshd verifies the certificate: `TrustedUserCAKeys` or `@cert-authority` for the CA, `RevokedKeys` for the KRL, `AuthorizedPrincipalsFile` for the principals.
-- keyroster only issues certificates and keeps those files in sync on each host.
+- Stock sshd verifies user certificates: `TrustedUserCAKeys` names the user CA, `RevokedKeys` the KRL and `AuthorizedPrincipalsFile` the principals.
+- The stock ssh client verifies host certificates: an `@cert-authority` line in a known-hosts file names the host CA, and `RevokedHostKeys` the host KRL.
+- keyroster only issues certificates and keeps those files in sync, on each host and on each client (`keyroster known-hosts sync`).
 
 ## Alternatives considered
 
@@ -26,7 +27,7 @@ Access platforms such as Teleport put a gateway or a custom sshd between users a
 - There is no session recording. The visibility promise covers who has access and who logged in, not what they did.
 - A revocation takes effect on a host only once it has fetched the new KRL.
 - Correctness is defined by stock OpenSSH behaviour across versions, so CI runs the end-to-end suite against real sshd built from OpenSSH 9.5p1 and 10.5p1. Windows' own 9.5p2 has no upstream release and is covered by a manual check only.
-- A restriction in a certificate is only as strong as the verifier on that host. It is guaranteed only on stock OpenSSH.
+- A restriction in a certificate is only as strong as the verifier on that host. Non-OpenSSH verifiers have dropped restrictions before (PITFALLS pitfall 9).
 
 ## Built today
 
@@ -39,3 +40,4 @@ No keyroster component relays SSH traffic. The end-to-end suites against real ss
 - [.planning/research/PITFALLS.md](../../.planning/research/PITFALLS.md): pitfall 9
 - [.planning/ROADMAP.md](../../.planning/ROADMAP.md): Phase 5 (other platforms)
 - [README.md](../../README.md), [CONTRIBUTING.md](../../CONTRIBUTING.md): the OpenSSH versions in CI
+- [docs/runbooks/enroll-user.md](../runbooks/enroll-user.md): the client's known-hosts file and `RevokedHostKeys`

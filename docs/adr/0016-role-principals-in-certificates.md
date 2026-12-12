@@ -9,10 +9,10 @@ Without an `AuthorizedPrincipalsFile`, sshd accepts a certificate whenever the l
 
 ## Decision
 
-- A certificate's principals are role principals, written `role:<name>`, plus `u:<username>` for a personal account. They are never raw account names or host names.
+- A user certificate's principals are role principals, by the convention `role:<name>`, plus `u:<username>` for a personal account, not raw account names or host names. The prefixes are a convention, not an enforced namespace: role validation accepts a principal such as `root`. What is enforced is the signer's principal rules: at least one and at most 32 principals, no duplicates, and each one 1 to 128 characters of lower-case letters, digits and `. _ @ : + -`, starting with a letter or digit. That leaves out wildcards, commas, `!`, `/`, whitespace and control characters.
 - Each host maps its local accounts to the role principals it accepts, with `AuthorizedPrincipalsFile`. A missing file means deny.
 - The agent writes those files from the admin-signed directory, which it verifies itself against the root-signed policy. One shared renderer, `directory.RenderPrincipalsFile`, serves the agent and the manual `keyroster host principals` command, so both write the same bytes.
-- The signer decides the principals. It recomputes the set from the installed directory and refuses a request that does not match it exactly. It also refuses empty principals and any with a wildcard, comma, whitespace or control character.
+- On a user login the signer decides the principals: it takes the set the installed directory grants the user for the requested roles and refuses a request that does not match it exactly. An admin-authorised certificate is different: its principals come from the admin-signed request and are checked against the CA profile and the principal rules above, not against the directory. Every certificate goes through those rules.
 - A role lists its principals and has its own maximum TTL. A host group maps each local account to the role principals it accepts.
 
 ## Alternatives considered
@@ -39,5 +39,7 @@ Roles, groups, host groups, the shared renderer, `keyroster host principals` and
 - [.planning/research/PITFALLS.md](../../.planning/research/PITFALLS.md): pitfalls 3 and 4
 - [.planning/research/ARCHITECTURE.md](../../.planning/research/ARCHITECTURE.md): host-side principal mapping, anti-pattern 5
 - [.planning/REQUIREMENTS.md](../../.planning/REQUIREMENTS.md): CA-02, AUTHZ-01, AUTHZ-02
+- [internal/cert/validate.go](../../internal/cert/validate.go), [internal/directory/directory.go](../../internal/directory/directory.go): the principal rules and the role validation
+- [internal/signer/login.go](../../internal/signer/login.go), [internal/signer/issue.go](../../internal/signer/issue.go): the login and the admin-authorised paths
 - [docs/cli-reference.md](../cli-reference.md): `host principals`
 - [docs/runbooks/host-setup.md](../runbooks/host-setup.md)

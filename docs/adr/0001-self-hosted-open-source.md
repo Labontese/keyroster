@@ -23,7 +23,7 @@ keyroster guards access to servers, so its CA key and its audit log have to stay
 
 - No hosted fallback exists. Key custody, rotation and backups are the operator's job.
 - The operator provides a TLS certificate that users' browsers trust, because passkeys need a trusted origin.
-- Anything that needs an outside service stays optional. Publishing log checkpoints to a public witness is off by default and never part of the core path.
+- Anything that needs an outside service stays optional. Publishing log checkpoints to a public witness is optional and off by default, and the research keeps any external anchor out of the core path. None is built.
 - Problems are reported in public issues. Vulnerabilities go through private reporting.
 
 ## Built today
@@ -36,5 +36,6 @@ The repository is public under Apache-2.0 and the README marks it pre-alpha. No 
 - [.planning/research/FEATURES.md](../../.planning/research/FEATURES.md): the paywall summary and the telemetry anti-feature
 - [.planning/phases/01-trust-core/01-CONTEXT.md](../../.planning/phases/01-trust-core/01-CONTEXT.md): D-03 (license), D-04 (public repository)
 - [.planning/phases/02-passkey-login-mvp/02-CONTEXT.md](../../.planning/phases/02-passkey-login-mvp/02-CONTEXT.md): D-10 (operator-provided TLS)
-- [.planning/research/ARCHITECTURE.md](../../.planning/research/ARCHITECTURE.md): public witnesses are optional
+- [.planning/research/ARCHITECTURE.md](../../.planning/research/ARCHITECTURE.md): public witnesses are optional and off by default
+- [.planning/research/STACK.md](../../.planning/research/STACK.md): the external Sigsum anchor is opt-in and not core-path
 - [README.md](../../README.md), [SECURITY.md](../../SECURITY.md), [LICENSE](../../LICENSE)

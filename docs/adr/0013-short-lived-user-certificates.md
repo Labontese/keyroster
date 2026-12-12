@@ -13,7 +13,7 @@ Revocation reaches a host only as a KRL file that its agent has fetched. A certi
 - The CLI generates the key in memory, loads key and certificate into `ssh-agent` with a lifetime equal to the certificate's remaining validity, and never writes the private key to disk.
 - Machine certificates are day-scale (24 hours by default), within the machine CA cap and the role caps. A machine renews by proving it holds its key.
 - Host certificates last the smaller of 30 days and the policy's host cap (720 hours by default). They are renewed at two thirds of their life, by proof of possession of the host key.
-- Revoking a person, host or machine revokes all their unexpired certificates, by serial, through the KRL.
+- Revoking a person, host or machine revokes the certificates the signer's issuance records show for them and that are still live, by serial, through the KRL. For a person it revokes, disables the user, then revokes again to catch a certificate issued in between (revoke runbook).
 
 ## Alternatives considered
 
@@ -24,7 +24,7 @@ Revocation reaches a host only as a KRL file that its agent has fetched. A certi
 
 - The CA becomes a login dependency. If it is down while certificates expire, users are locked out, so an offline break-glass CA scoped to one emergency account is planned (BREAK-01).
 - People re-authenticate with a passkey every few hours.
-- KRL entries for short-lived serials can be pruned after the certificate's `valid_before`. Key and CA-key revocations are never pruned.
+- KRL entries for short-lived serials can be pruned once the certificate has expired, with a margin for host clocks (ADR 0010).
 - Revocation delay is the agent's poll interval, about one minute.
 
 ## Built today
@@ -41,4 +41,5 @@ The caps and defaults are built: 12 hours, 720 hours and 24 hours in `root genes
 - [.planning/phases/03-linux-agent-and-revocation/03-CONTEXT.md](../../.planning/phases/03-linux-agent-and-revocation/03-CONTEXT.md): D-09, D-10, D-15, D-16
 - [.planning/REQUIREMENTS.md](../../.planning/REQUIREMENTS.md): AUTH-03, AUTH-06, REVOKE-01, BREAK-01
 - [docs/cli-reference.md](../cli-reference.md): `root genesis-policy` defaults
+- [docs/runbooks/revoke.md](../runbooks/revoke.md): revoking a person
 - [docs/runbooks/host-setup.md](../runbooks/host-setup.md): host certificate lifetime, [.planning/ROADMAP.md](../../.planning/ROADMAP.md): plans 03-09 and 03-11b

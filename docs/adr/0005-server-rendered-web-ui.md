@@ -25,7 +25,7 @@ The web UI is the most privileged surface of the server: approvals and revocatio
 
 - Interaction is limited to what forms and one script can do.
 - A CSP without inline script means every behaviour change goes through the one JavaScript file or the server.
-- The custody warning is rendered by the server on every page, from the custody the signer reports, not by client code.
+- The custody warning is rendered by the server, from the custody the signer reports, not by client code. Pages built from the signer's status carry it while any key is in software custody. Error pages answered without a status (the signer cannot be reached, an internal error, a rate-limit answer and some not-found answers) do not.
 
 ## Built today
 
@@ -36,4 +36,4 @@ The web UI is the most privileged surface of the server: approvals and revocatio
 - [.planning/research/STACK.md](../../.planning/research/STACK.md): Web UI, What NOT to Use
 - [.planning/phases/02-passkey-login-mvp/02-CONTEXT.md](../../.planning/phases/02-passkey-login-mvp/02-CONTEXT.md): the web UI stack carried forward, D-02 (UI scope), D-18 (custody banner)
 - [.planning/REQUIREMENTS.md](../../.planning/REQUIREMENTS.md): UI-01 to UI-04
-- [internal/server/headers.go](../../internal/server/headers.go), [internal/server/web/embed.go](../../internal/server/web/embed.go)
+- [internal/server/headers.go](../../internal/server/headers.go), [internal/server/web/embed.go](../../internal/server/web/embed.go), [internal/server/render.go](../../internal/server/render.go): where the banner is set

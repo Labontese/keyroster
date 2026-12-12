@@ -12,7 +12,7 @@ Revocation reaches sshd as an OpenSSH Key Revocation List (`RevokedKeys`). If th
 - `internal/krl` writes and reads KRLs itself, following `PROTOCOL.krl`. The format is small: the stack research estimated 400 to 600 lines.
 - The encoder is deterministic: the same set always gives the same bytes. It writes certificate sections (serials, ranges, key IDs) and explicit keys. It never writes a signature, fingerprint, extension or bitmap section.
 - The parser reads every section type `ssh-keygen` may write, strictly, with memory bounded by its input. A KRL is capped at 4 MiB.
-- `ssh-keygen -Q` is the test oracle, in both directions, and every parser has a native fuzz target. CI runs each fuzz target for 30 seconds.
+- `ssh-keygen -Q` is the test oracle, in both directions, and the parser and the encoder each have a native fuzz target (`FuzzParseKRL`, `FuzzEncodeKRL`). CI runs each fuzz target for 30 seconds.
 - The signer and `audit verify` share one liveness rule, one pruning rule and one set builder, so they cannot disagree on what a KRL must list.
 
 ## Alternatives considered
@@ -25,7 +25,7 @@ Revocation reaches sshd as an OpenSSH Key Revocation List (`RevokedKeys`). If th
 
 - A security-critical parser is the project's own code, so it needs fuzzing and the oracle tests as a standing cost.
 - A KRL can hold at most 4 MiB. The runbook for revocation names the refusal when the cap is reached.
-- Serial entries may be pruned only after a certificate's `valid_before`. Key and CA-key revocations are never pruned.
+- An entry whose certificate's `valid_before` is known is dropped from a KRL once `valid_before` plus 300 seconds (`krl.PruneMargin`) has passed. An entry whose validity is unknown (0) is not pruned, and the research states that key and CA-key revocations are never pruned.
 - Only KRL format version 1 is written.
 
 ## Built today

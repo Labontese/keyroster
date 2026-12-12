@@ -28,9 +28,10 @@ A checkpoint is signed by the log key, and the key defines the log's origin. Unt
 ## Consequences
 
 - Seals are never pruned. A seal is the checkpoint row of its size, and no code deletes or rewrites those rows.
-- A verifier from before this change refuses an export that has `seals` or a kind 17 entry, because it parses strictly. A single-key export verifies in every version.
+- A verifier from before this change refuses an export that has `seals` or a kind 17 entry, because it parses strictly. A single-key export is unchanged, so the plan expects it to verify in every version.
 - The agents' chain rule alone would accept a return to a key two bundles back. The signer and `audit verify` refuse it.
-- Restore across a rotation (03-13d) and the ops key (03-13c) are separate plans. A log rotation in the same ceremony as a CA change is allowed in code and advised against in the runbook.
+- Restore across a rotation (03-13d) and the ops key (03-13c) are separate plans.
+- The plan allows a log rotation in the same ceremony as a CA change and advises against it (precedent: one role per ceremony). That advice is a planned addition to `docs/runbooks/ca-rotation.md` (03-13b) and is not in the runbook today.
 
 ## Built today
 

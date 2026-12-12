@@ -25,13 +25,13 @@ The core promise is that nobody can hide what they granted. A plain hash chain p
 
 ## Consequences
 
-- Tamper evidence is only as strong as who holds an earlier checkpoint. Agents and the CLI are meant to keep one and check consistency, and an independent witness is meant to cosign. Both are planned for Phase 4 (VIS-02).
+- Tamper evidence is only as strong as who holds an earlier checkpoint. An operator can check an export against one by hand (`audit verify --previous`). Agents and the CLI are meant to keep a checkpoint and check consistency automatically at sync, and an independent witness is meant to cosign. Both are planned for Phase 4 (VIS-02).
 - A log cannot show a certificate that was signed outside keyroster. Login reconciliation against sshd's own login lines is the planned answer (VIS-05, Phase 5).
 - Every new leaf kind needs its verification rule in the same change.
 
 ## Built today
 
-The log, the checkpoints, `export-log` and `audit verify` are built, with 17 leaf kinds. Outside `internal/signer` and `internal/audit`, only the CLI's `audit` and `revoke recover` commands import `internal/tlog`: no agent or server code reads the log. There is no witness, no agent or CLI consistency check and no inclusion-proof view in the UI.
+The log, the checkpoints, `export-log` and `audit verify` are built, with 17 leaf kinds. Outside `internal/signer` and `internal/audit`, only the CLI's `audit` and `revoke recover` commands import `internal/tlog`: no agent or server code reads the log. `keyroster audit verify --previous` checks that an export extends an earlier checkpoint or export that the operator kept. Missing are the automatic consistency check when an agent or the CLI syncs, a witness and an inclusion-proof view in the UI.
 
 ## Sources
 
@@ -41,5 +41,6 @@ The log, the checkpoints, `export-log` and `audit verify` are built, with 17 lea
 - [.planning/research/PITFALLS.md](../../.planning/research/PITFALLS.md): pitfall 12
 - [.planning/phases/01-trust-core/01-CONTEXT.md](../../.planning/phases/01-trust-core/01-CONTEXT.md): D-15, and [01-RESEARCH.md](../../.planning/phases/01-trust-core/01-RESEARCH.md) open question 3
 - [.planning/REQUIREMENTS.md](../../.planning/REQUIREMENTS.md): VIS-01 to VIS-05
-- [docs/format-registry.md](../format-registry.md), [docs/cli-reference.md](../cli-reference.md): `audit verify`
+- [.planning/ROADMAP.md](../../.planning/ROADMAP.md): Phase 4, success criterion 4
+- [docs/format-registry.md](../format-registry.md), [docs/cli-reference.md](../cli-reference.md): `audit verify` and its `--previous` flag
 - [internal/tlog/log.go](../../internal/tlog/log.go), [internal/tlog/checkpoint.go](../../internal/tlog/checkpoint.go)

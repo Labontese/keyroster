@@ -27,7 +27,8 @@ The first release is meant to be self-contained, with as small an attack surface
 - The operator needs a DNS name and a TLS certificate that browsers trust, because WebAuthn rejects IP origins and certificate errors.
 - Changing the hostname later invalidates every enrolled passkey. This is one-way.
 - Sign counters are not relied on, because synced passkeys report zero.
-- Today one admin signature binds a credential. Requiring a quorum to bind or reset one is AUTH-05, planned for Phase 4.
+- A credential is bound or reset by installing a new directory version, and that already needs the policy's `admin_quorum` of distinct admin signatures. The CLI can co-sign a proposal (`keyroster directory sign`). The quorum is 1 unless the root sets a higher one, so by default one admin signature suffices.
+- AUTH-05 ("binding or resetting a user's credential requires admin quorum") is still pending in REQUIREMENTS, assigned to Phase 4. 02-CONTEXT D-01 says Phase 4 raises the quorum value, not the format. ROADMAP's Phase 4 criterion adds that a change to credentials or quorum settings takes effect only after the configured quorum approves it.
 
 ## Built today
 
@@ -41,5 +42,6 @@ Phase 2 is verified: invites, passkey registration, web sign-in and `keyroster l
 - [.planning/research/PITFALLS.md](../../.planning/research/PITFALLS.md): pitfalls 13 and 14
 - [.planning/phases/02-passkey-login-mvp/02-CONTEXT.md](../../.planning/phases/02-passkey-login-mvp/02-CONTEXT.md): D-03, D-05, D-09, D-12, D-13
 - [.planning/REQUIREMENTS.md](../../.planning/REQUIREMENTS.md): AUTH-01 to AUTH-05
-- [.planning/ROADMAP.md](../../.planning/ROADMAP.md): Phase 2 verification
+- [.planning/ROADMAP.md](../../.planning/ROADMAP.md): Phase 2 verification, Phase 4 success criterion 1
 - [internal/server/routes_test.go](../../internal/server/routes_test.go)
+- [internal/signer/directory.go](../../internal/signer/directory.go), [internal/directory/verify.go](../../internal/directory/verify.go), [cmd/keyroster/directory.go](../../cmd/keyroster/directory.go): the quorum check on a directory install and `directory sign`

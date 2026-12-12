@@ -52,7 +52,7 @@ Every decision, reason and rejected alternative in a record must be stated in a 
 | [0005](0005-server-rendered-web-ui.md) | A server-rendered web UI with no npm | Accepted |
 | [0006](0006-separate-signer-that-verifies-evidence.md) | A separate, network-less signer that verifies evidence itself | Accepted |
 | [0007](0007-offline-root-signs-bundles-never-certificates.md) | An offline root that signs bundles and policy, never certificates | Accepted |
-| [0008](0008-key-custody-hardware-is-optional.md) | Key custody: hardware is optional, software is for evaluation only | Accepted |
+| [0008](0008-key-custody-hardware-is-optional.md) | Key custody: hardware is optional, and software custody is labelled evaluation only | Accepted |
 | [0009](0009-signed-documents-and-pull-only-agents.md) | Signed documents and pull-only agents | Accepted |
 | [0010](0010-own-krl-encoder.md) | The project owns its KRL encoder and parser | Accepted |
 | [0011](0011-merkle-audit-log-not-hash-chain.md) | A Merkle audit log with signed checkpoints, not a hash chain | Accepted |

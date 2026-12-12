@@ -10,7 +10,8 @@ The project needs a mature library to build, sign and parse OpenSSH certificates
 ## Decision
 
 - Every binary is written in Go and built with `CGO_ENABLED=0 go build -trimpath`.
-- Certificates are built and signed natively with `golang.org/x/crypto/ssh`. `ssh-keygen` and a real sshd are test oracles only, never a runtime dependency.
+- Certificates are built and signed natively with `golang.org/x/crypto/ssh`, never by shelling out to `ssh-keygen`. `ssh-keygen` and a real sshd are the test oracle in CI.
+- The one runtime use of `ssh-keygen` is on the host: the agent runs the host's own `ssh-keygen -l` on every CA line and `ssh-keygen -Q` on every KRL before it installs them, so the host's own tools must read what sshd will read.
 - The standard library supplies the HTTP server, TLS, templates and most of the crypto. Dependencies are kept few.
 - The one exception is optional hardware backends behind build tags (the `piv` tag needs cgo). They are not in the default binaries.
 
@@ -38,3 +39,4 @@ The project needs a mature library to build, sign and parse OpenSSH certificates
 - [.planning/phases/02-passkey-login-mvp/02-CONTEXT.md](../../.planning/phases/02-passkey-login-mvp/02-CONTEXT.md): static binaries carried forward
 - [.planning/REQUIREMENTS.md](../../.planning/REQUIREMENTS.md): REPO-05, REPO-06
 - [go.mod](../../go.mod), [README.md](../../README.md), [CONTRIBUTING.md](../../CONTRIBUTING.md): the `build-piv` and `govulncheck` checks
+- [internal/agent/apply/validate.go](../../internal/agent/apply/validate.go), [internal/agent/apply/sshd.go](../../internal/agent/apply/sshd.go): the agent's own use of `ssh-keygen -l` and `-Q`
