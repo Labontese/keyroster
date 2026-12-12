@@ -31,7 +31,7 @@ A checkpoint is signed by the log key, and the key defines the log's origin. Unt
 - A verifier from before this change refuses an export that has `seals` or a kind 17 entry, because it parses strictly. A single-key export is unchanged, so the plan expects it to verify in every version.
 - The agents' chain rule alone would accept a return to a key two bundles back. The signer and `audit verify` refuse it.
 - Restore across a rotation (03-13d) and the ops key (03-13c) are separate plans.
-- The plan allows a log rotation in the same ceremony as a CA change and advises against it (precedent: one role per ceremony). `root sign` builds such a successor; `docs/runbooks/ca-rotation.md` "Rotating the log key" gives the advice.
+- The plan allows a log rotation in the same ceremony as a CA change and advises against it (precedent: one role per ceremony). `root sign` builds such a successor: the test `log_rotate_with_ca_next_ok` (`cmd/keyroster/root_test.go`) builds one that adds a next CA key and replaces the log key, and `trust verify --prev` prints both changes. UNVERIFIED: a successor that combines a log rotation with a CA switch, and the install of any combined successor on a signer; no test runs either. `docs/runbooks/ca-rotation.md` "Rotating the log key" gives the advice.
 
 ## Built today
 
